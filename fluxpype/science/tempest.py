@@ -818,7 +818,10 @@ def outflows(r, nmods, nsteps, rhs, ucr):
         dUdrc[j, 1] = dUdrcplus[j]
         if icrit[j] != -1:
             locCrit[j] = rC[j] - 1.0
-            u[j, :] = slope2curve(r, icrit[j], rC[j], uC[j], dUdrc[j, :], ucr[j, :], rhs[j, :])
+            try:
+                u[j, :] = slope2curve(r, icrit[j], rC[j], uC[j], dUdrc[j, :], ucr[j, :], rhs[j, :])
+            except FloatingPointError:
+                u[j, :] = np.NAN
     return u, locCrit
 
 
@@ -827,44 +830,90 @@ def critSlope(r, models, steps, rhs, ucr, indexcrit):
     PURPOSE: Given the RHS and critical speed profile, find the slope
         of the solar wind outflow at the critical point using the
         following method:
-        du/dr = N/D = 0/0 at critical point : L'Hoptial's Rule
+        du/dr = N/D = 0/0 at critical point : L'Hôpital's Rule
         N = RHS from parkerRHS or fullRHS, D = u - (_floor(uC, EPS) ** 2/u)
         du/dr = [dN/dr] / [dD/dr]
         where dD/dr = (du/dr) + [(uC/u)**2](du/dr) - (uC/u)*duc/dr)
                     = 2(du/dr) - duC/dr  at r=rC, u=uC
-        du/dr = 0.5*(duC/dr + np.sqrt((duC/dr)**2 + 2*dN/dr))
+        du/dr = 0.5*(duC/dr + sqrt((duC/dr)**2 + 2*dN/dr))
     INPUTS:
         r - radius array where all profiles are defined
         models - number of models given
         steps - number of steps for each model
         rhs - rhs used to find critical points (where rhs is zero)
         ucr - critical speed profile, only = u(r) at true critical point
-        indexcrit - location in rhs, ucr, r where the critical point lies
+        indexcrit - location in rhs, ucr, r *near* the critical point.
+                    When called as `critSlope(..., icrit+1)` it brackets (icrit, icrit+1);
+                    when called as `critSlope(..., icrit)` it brackets (icrit-1, icrit).
     OUTPUT:
-        rC - critical radius (in cm), found by r[indexcrit]
-        uC - crtical speed (in cm/s), found by ucr[indexcrit]
-        dUdrc - slope of outflow at indexcrit
+        rC - critical radius (in cm), found by interpolating where rhs==0
+        uC - critical speed (in cm/s), interpolated at rC from ucr
+        dUdrc - slope of outflow at rC
     EXTERNAL PACKAGES: numpy
     """
-    dNdr = quickDeriv(rhs, r, models, steps)
-    duCdr = quickDeriv(ucr, r, models, steps)
-    rC = np.zeros(models)
-    uC = np.zeros(models)
-    dUdrc = np.zeros(models)
-    dNdrC = np.zeros(models)
-    for j in range(0, models):
+    # Precompute derivatives on the grid
+    dNdr = quickDeriv(rhs, r, models, steps)   # d(rhs)/dr
+    duCdr = quickDeriv(ucr, r, models, steps)  # d(u_cr)/dr
+
+    rC = np.full(models, np.nan)
+    uC = np.full(models, np.nan)
+    dUdrc = np.full(models, np.nan)
+
+    for j in range(models):
         iCrit = int(indexcrit[j])
-        if indexcrit[j] != -1:
-            uC[j] = ucr[j, iCrit]
-            rC[j] = r[iCrit]
-            dNdrC[j] = dNdr[j, iCrit]
-            radicand = _floor(duCdr[j, iCrit], EPS) ** 2 + (2.0 * dNdrC[j])
-            if radicand <= 0:
-                radicand = 0
-                print("invalid value encountered in sqrt, set to 0")
-            dUdrc[j] = 0.5 * (duCdr[j, iCrit] + np.sqrt(radicand))
+
+        if indexcrit[j] == -1 or iCrit < 0 or iCrit >= steps-1:
+            # No valid critical point bracketing; leave NaNs
+            continue
+
+        # Try to pick a sign-changing bracket. Prefer (iCrit-1, iCrit) if it changes sign,
+        # otherwise fall back to (iCrit, iCrit+1) when valid. This supports the two-sided
+        # calls from outflows(): critSlope(..., icrit+1) and critSlope(..., icrit).
+        i1 = max(0, iCrit-1)
+        i2 = i1 + 1
+        if np.sign(rhs[j, i1]) == np.sign(rhs[j, i2]):
+            # If that pair doesn't bracket, try shifting to (iCrit, iCrit+1)
+            if iCrit + 1 < steps and np.sign(rhs[j, iCrit]) != np.sign(rhs[j, iCrit+1]):
+                i1, i2 = iCrit, iCrit + 1
+            # As a last resort, keep (i1,i2) even if it doesn't change sign; we'll still
+            # compute a reasonable rC (midpoint) to avoid crashes.
+
+        r1, r2 = r[i1], r[i2]
+        f1, f2 = rhs[j, i1], rhs[j, i2]
+
+        # Linear interpolation for zero-crossing of RHS to get true critical radius
+        if f2 != f1:
+            rCj = r1 - f1 * (r2 - r1) / (f2 - f1)
+            # Constrain rCj to lie within [r1, r2] to avoid extrapolation artifacts
+            if rCj < min(r1, r2) or rCj > max(r1, r2):
+                rCj = 0.5 * (r1 + r2)
+        else:
+            # Flat segment; fall back to midpoint
+            rCj = 0.5 * (r1 + r2)
+
+        rC[j] = rCj
+
+        # Interpolate required quantities at rC
+        uCj = np.interp(rCj, r, ucr[j, :])
+        dNdrC = np.interp(rCj, r, dNdr[j, :])
+        duCdrC = np.interp(rCj, r, duCdr[j, :])
+
+        # L'Hôpital slope at the critical point: du/dr = 0.5*(duC/dr + sqrt( (duC/dr)^2 + 2*dN/dr ))
+        radicand = duCdrC**2 + 2.0 * dNdrC
+        if not np.isfinite(radicand) or radicand <= 0:
+            radicand = 0.0
+            print(f"invalid value encountered in sqrt at rC (interpolated), set to 0")
+            # raise FloatingPointError
+
+        dUdrc[j] = 0.5 * (duCdrC + np.sqrt(radicand))
+        uC[j] = uCj
+
     if models > 1:
-        print("range of slopes:", min(dUdrc), max(dUdrc))
+        try:
+            print("range of slopes:", np.nanmin(dUdrc), np.nanmax(dUdrc))
+        except ValueError:
+            # all-NaN case
+            pass
     return rC, uC, dUdrc
 
 
@@ -903,7 +952,7 @@ def slope2curve(r, iC, rpt, upt, dUdrpt, ucrj, rhsj):
         if u[i - 1] < 0:
             u[i - 1] = u[i]
             print("Negative value encountered (down), i=", i)
-            # raise FloatingPointError
+            raise FloatingPointError
 
     for i in range(iC + 2, npoints - 1):
         # loops from iC+2 to npoints-2 inclusive
@@ -913,7 +962,7 @@ def slope2curve(r, iC, rpt, upt, dUdrpt, ucrj, rhsj):
         if u[i + 1] < 0:
             u[i + 1] = u[i]
             print("Negative value encountered (up), i=", i)
-            # raise FloatingPointError
+            raise FloatingPointError
     return u
 
 
@@ -1020,7 +1069,7 @@ def plot_tempest(file, ax=None):
     # ax.plot(zx-1, u_miranda.T, 'g')
     # ax.plot(zx-1, u_miranda[0].T, 'g', label='$u_{sw}~$Miranda')
     ax.plot(zx, u_prospero.T, "m:")
-    ax.plot(zx, np.ones_like(u_prospero[0].T), "m:", label="$u_{sw}~$Prospero")
+    ax.plot(zx, np.nan * np.ones_like(u_prospero[0].T), "m:", label="$u_{sw}~$Prospero")
     # ax.plot(zx, rho.T*_floor(10, EPS) ** 5, label='rho x $10^5$')
     # print(zTR)
     Rsun = 6.955e10
@@ -1074,7 +1123,7 @@ def write_interpolated_file(filename, tempest_file):
     df_new = df.loc[:, ["fnum", "radius", "b_mag2"]]
     # thing = df_new.groupby("fnum")
 
-    fine_radial_distance = np.logspace(-1.25, np.log10(220), 100)
+    fine_radial_distance = np.logspace(-1.25, np.log10(220), 150)
     # print(fine_radial_distance)
     doplot = True
     if doplot:
