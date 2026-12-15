@@ -42,3 +42,25 @@ def test_compare_constant_images(tmp_path):
     assert s["median_log_ratio"] == pytest.approx(np.log10(0.5), abs=1e-3)
     with fits.open(out) as h:
         assert np.nanmax(h["AIA_REPROJ"].data) == pytest.approx(10.0, rel=1e-3)
+
+
+def test_compare_keeps_off_limb_aia(tmp_path):
+    """Off-limb AIA pixels have no point on the solar surface; the reprojection must still fill them (spherical
+    screen), not return NaN for the whole corona above the limb."""
+    n, scale = 100, 30.0  # 3000 arcsec field: limb at ~957 arcsec for DSUN 1.5e11 m
+    model = tmp_path / "model.fits"
+    fits.HDUList(
+        [fits.PrimaryHDU(), fits.ImageHDU(np.ones((n, n)), header=_hpc_header(n, scale), name="SYN_A193")]
+    ).writeto(model)
+    ah = _hpc_header(400, 7.5)
+    ah["INSTRUME"], ah["TELESCOP"], ah["WAVELNTH"], ah["WAVEUNIT"] = "AIA_3", "SDO/AIA", 193, "angstrom"
+    aiaf = tmp_path / "aia.fits"
+    fits.writeto(aiaf, np.full((400, 400), 10.0, np.float32), ah)
+    out, _ = aia.compare(str(model), str(aiaf), 193, png=False)
+    with fits.open(out) as h:
+        a = h["AIA_REPROJ"].data
+    y, x = np.mgrid[0:n, 0:n]
+    r = np.hypot(x + 0.5 - n / 2, y + 0.5 - n / 2) * scale
+    ring = (r > 1100) & (r < 1400)
+    assert np.isfinite(a[ring]).all()
+    assert np.nanmedian(a[ring]) == pytest.approx(10.0, rel=1e-3)
