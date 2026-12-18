@@ -1,17 +1,20 @@
 """
 Find and download ADAPT maps straight from the NSO archive listing.
 
-sunpy's ADAPTClient (7.1) splits the archive at 2024-09-28 into an "old" file
-name pattern (a letter for the version month) and a "new" one (a digit). NSO has
-since renamed its older files to the new pattern, for example
-``2015/adapt40311_044012_201502010000_i00005600n1.fts.gz``, so the client finds
-nothing before late 2024. Reading the year's directory listing ourselves works
-for every year.
+The file name template has not changed. Its code-version field ``CCE`` used to
+end in a letter (for example ``03k``) and, since ADAPT 4.1 (2024-09), ends in a
+digit (``041``). sunpy's ADAPTClient (7.1) assumes the letter form for any map
+before 2024-09-28. In Feb-Mar 2026 NSO regenerated the whole GONG archive
+(2010 on) with ADAPT 4.4.1 (header ``MODELVER = '4.04.01'``), so every file now
+reads ``adapt4X311_044012_...`` and the older letter-coded files are gone (they
+return 404). The client therefore finds nothing before late 2024. Reading the
+year's directory listing ourselves works for every year. Template and version
+history: https://gong.nso.edu/adapt/maps/adapt-sift_dashboard-readme_nso.html
 
-File name fields (https://gong.nso.edu/adapt/maps/adapt_filename_notes.txt):
+File name fields (same readme; the older adapt_filename_notes.txt now 404s):
 ``adapt4 <lon type> <input source> <assimilation> <resolution> _ <version> _
 <YYYYMMDDHHMM> _ <evolution mode> <time since last obs> <helio> <mag> .fts.gz``.
-Lon type 0 is Carrington fixed, 1 central meridian, 2 east limb.
+Lon type 0 is Carrington fixed, 1 central meridian (the only two the readme lists).
 """
 
 import datetime as _dt

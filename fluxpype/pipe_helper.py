@@ -1280,8 +1280,9 @@ def get_ADAPT_file(
         emit("\t\tNo file found!")
 
     emit("\tSearching the NSO archive for an ADAPT map...")
-    # sunpy's ADAPTClient finds nothing before 2024-09-28 since NSO renamed its
-    # older files, so read NSO's directory listing directly (fluxpype.adapt_nso).
+    # sunpy's ADAPTClient finds nothing before 2024-09-28: NSO regenerated its
+    # archive with ADAPT 4.4 (version field now digits, which sunpy expects only
+    # after 2024-09), so read NSO's directory listing directly (fluxpype.adapt_nso).
     from fluxpype import adapt_nso
 
     to_dt = lambda t: t.to_datetime() if hasattr(t, "to_datetime") else t
