@@ -90,3 +90,34 @@ jobs:
               sys.exit("the tests would skip: the probe above cannot load FLUX")
           EOF
           python -X faulthandler -m pytest -v --durations=5 -o faulthandler_timeout=150 -m realflux tests/realflux -rs
+
+  # TEMPORARY: which compiler flags give the recorded answers on ARM?
+  flags:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04-arm, macos-15, macos-15-intel]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v7
+      - run: ./install.sh || true
+      - name: flags
+        shell: bash
+        run: |
+          source .venv/bin/activate
+          pip install -q pytest
+          cat > /tmp/one.py <<'EOF'
+          import sys
+          sys.path.insert(0, ".")
+          from tests.realflux import support as s
+          for f in ("simple-4", "planar_shear2"):
+              g = s.load_golden()["fixtures"][f]
+              r = s.run_relax(s.DATA / "fixtures" / (f + ".flux"), g["cycles"], g["steps"], "/tmp/out.flux")
+              print("   ", f, r["final"], (r["sha256"] or "")[:12], "reference", g["reference"], flush=True)
+          EOF
+          for o in "-O2" "" "-O2 -ffp-contract=off" "-ffp-contract=off" "-O2 -fsigned-char"  "-O2 -ffp-contract=off -fsigned-char"; do
+            echo "=== OPT=[$o]"
+            OPT="$o" ~/.local/flux/src/install.sh --no-packages 2>&1 | grep "FLUX works\|not reduce\|not installed" || true
+            python /tmp/one.py 2>&1 | tail -n 4
+          done
