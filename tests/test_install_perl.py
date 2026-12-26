@@ -46,7 +46,7 @@ def _fake_perl(tmp_path, body):
 
 
 def test_doctor_names_the_missing_pipeline_modules(monkeypatch, tmp_path):
-    fake = _fake_perl(tmp_path, 'case "$*" in *Text::CSV*) printf "Text::CSV Math::RungeKutta ";; esac')
+    fake = _fake_perl(tmp_path, 'case "$*" in *Text::CSV*) printf "Text::CSV Math::RungeKutta ";; *) echo 1.0;; esac')
     monkeypatch.setattr(doctor, "_flux_perl", lambda: fake)
     row = {name: (ok, detail) for name, ok, detail, _ in doctor.checks()}["pipeline Perl modules"]
     assert row == (False, "missing: Text::CSV Math::RungeKutta")
