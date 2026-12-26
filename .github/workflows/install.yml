@@ -63,9 +63,6 @@ jobs:
       - name: Install
         timeout-minutes: 35
         run: time ./install.sh
-      - name: Log of the core build
-        if: failure()
-        run: tail -n 300 ~/.local/flux/install.log
       - name: Installing again keeps what is there
         run: time ./install.sh
       - name: The whole pipeline script loads, without activating the environment
@@ -91,3 +88,6 @@ jobs:
               sys.exit("the tests would skip: the probe above cannot load FLUX")
           EOF
           python -X faulthandler -m pytest -v --durations=5 -o faulthandler_timeout=150 -m realflux tests/realflux -rs
+      - name: Log of the core build
+        if: failure()
+        run: tail -n 300 ~/.local/flux/install.log

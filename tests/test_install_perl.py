@@ -61,4 +61,5 @@ def test_doctor_judges_the_libflux_that_install_sh_linked(monkeypatch, tmp_path)
     (tmp_path / "flux" / "bin" / "flux-perl").write_text("")
     monkeypatch.setattr(doctor, "_flux_perl", lambda: fake)
     assert doctor._libflux_candidates() == [str(lib)]
+    assert doctor.libflux_check() == (True, f"{lib}: built by install.sh", "")
     assert doctor.flux_loads()

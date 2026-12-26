@@ -151,6 +151,8 @@ def libflux_check(paths=None):
         return None, detail, _advice(level, _checkout_dir())
     if level == "optimized":
         return True, detail, ""
+    if os.path.isfile(os.path.join(os.path.dirname(os.path.dirname(results[0][0])), "bin", "flux-perl")):
+        return True, f"{results[0][0]}: built by install.sh", ""  # clang records no flags; the script passes -O2
     return "info", detail, f"hint: optimization level cannot be read; for speed build with {O2_MAKE}. {TRAP}"
 
 
