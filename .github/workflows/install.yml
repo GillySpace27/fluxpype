@@ -35,7 +35,8 @@ jobs:
           - { name: AlmaLinux 9, runner: ubuntu-24.04, image: "almalinux:9" }
           - { name: Ubuntu 24.04 ARM with sudo, runner: ubuntu-24.04-arm, image: "" }
           - { name: macOS Apple silicon, runner: macos-15, image: "" }
-          - { name: macOS Intel, runner: macos-15-intel, image: "" }
+          - { name: Ubuntu with conda, runner: ubuntu-24.04, image: "", conda: true }
+          - { name: macOS Intel with conda, runner: macos-15-intel, image: "", conda: true }
     runs-on: ${{ matrix.runner }}
     container: ${{ matrix.image }}
     timeout-minutes: 60
@@ -61,8 +62,18 @@ jobs:
           $S mkdir -p /usr/local/lib && $S mv libflux.a /usr/local/lib/libflux.a
           echo "PERL5LIB=$HOME/old-perl" >> "$GITHUB_ENV"
       - name: Install
+        if: "!matrix.conda"
         timeout-minutes: 35
         run: time ./install.sh
+      - name: Install, in a conda environment
+        if: matrix.conda
+        timeout-minutes: 35
+        run: |
+          [ -n "${CONDA:-}" ] || { brew install --cask miniforge; CONDA=$(conda info --base); }
+          source "$CONDA/etc/profile.d/conda.sh"
+          conda create -q -y -n flux --override-channels -c conda-forge c-compiler make gnuplot gsl perl perl-app-cpanminus
+          conda activate flux
+          time ./install.sh --perl "$CONDA_PREFIX/bin/perl"
       - name: Installing again keeps what is there
         run: time ./install.sh
       - name: The whole pipeline script loads, without activating the environment

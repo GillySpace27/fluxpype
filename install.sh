@@ -5,6 +5,7 @@
 #   ./install.sh --core                # rebuild the FLUX core even when a working one is found
 #   ./install.sh --no-core             # only the Python half
 #   ./install.sh --core-src DIR        # build the core from your own fluxon-mhd checkout (implies --core)
+#   ./install.sh --perl PATH           # build the core for this Perl, e.g. a conda environment's (implies --core)
 #   PYTHON=/path/to/python ./install.sh
 #
 # Two halves:
@@ -19,16 +20,18 @@ cd "$(dirname "$0")"
 # The FLUX core this version of fluxpype is installed with. It gives the recorded realflux golden answers byte for byte
 # (.github/workflows/install.yml checks).
 CORE_REPO=https://github.com/GillySpace27/fluxon-mhd.git
-CORE_SHA=7612470349a50e944a85100641efa8198e909731
+CORE_SHA=51c1b15ec9400f40fc849f22fe2647599bff5d98
 FLUX_HOME=${FLUX_HOME:-$HOME/.local/flux}
 
 core=auto
 core_src=
+core_perl=
 while [ $# -gt 0 ]; do
   case $1 in
     --core) core=yes; shift ;;
     --no-core) core=no; shift ;;
     --core-src) core=yes; core_src=$(cd "${2:?--core-src needs a folder}" && pwd); shift 2 ;;
+    --perl) core=yes; core_perl=${2:?--perl needs a path}; shift 2 ;;
     -h|--help) sed -n '2,/^set -/{/^set -/d;s/^# \{0,1\}//;p;}' "$0"; exit 0 ;;
     *) echo "Unknown option: $1 (try --help)" >&2; exit 2 ;;
   esac
@@ -98,7 +101,7 @@ if [ "$core" = yes ]; then
     git -C "$core_src" fetch -q --depth 1 "$CORE_REPO" "$CORE_SHA"
     git -C "$core_src" checkout -q --force FETCH_HEAD
   fi
-  "$core_src/install.sh" --prefix "$FLUX_HOME"
+  "$core_src/install.sh" --prefix "$FLUX_HOME" ${core_perl:+--perl "$core_perl"}
   echo "$stamp" > "$FLUX_HOME/commit"
   ln -sf "$FLUX_HOME/bin/flux-perl" .venv/bin/perl
   if ! flux_loads; then

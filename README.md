@@ -15,7 +15,8 @@ FLUXpype is derived from FLUX ([fluxon-mhd](https://github.com/lowderchris/fluxo
 On Ubuntu, Debian or a Mac, one command installs both halves of FLUX: the **core** (a C library with Perl/PDL
 bindings, [fluxon-mhd](https://github.com/GillySpace27/fluxon-mhd)) and this **Python wrapper**.
 
-1. **Install.** On a Mac, have [Homebrew](https://brew.sh) first.
+1. **Install.** On a Mac, have [Homebrew](https://brew.sh) first. On an Intel Mac, use conda
+   instead (see the link below).
 
    ```sh
    git clone https://github.com/GillySpace27/fluxpype.git
@@ -28,8 +29,9 @@ bindings, [fluxon-mhd](https://github.com/GillySpace27/fluxon-mhd)) and this **P
    `flux-doctor`, which checks every part and prints the fix for anything missing. Run `flux-doctor` again any time.
 
    A FLUX that already works in your Perl is kept. `./install.sh --core` builds a fresh one beside it,
-   `--core-src DIR` builds it from your own fluxon-mhd checkout, and `--help` lists the rest. No shell startup file is
-   edited: the `.venv` gets its own `perl` with FLUX on its path.
+   `--core-src DIR` builds it from your own fluxon-mhd checkout, `--perl PATH` builds it for another Perl (a conda
+   one, say), and `--help` lists the rest. No shell startup file is edited: the `.venv` gets its own `perl` with FLUX
+   on its path.
    Other systems, conda and troubleshooting:
    [fluxon-mhd/doc/install.md](https://github.com/GillySpace27/fluxon-mhd/blob/main/doc/install.md).
 
