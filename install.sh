@@ -16,10 +16,10 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
-# The FLUX core this version of fluxpype is installed with. Its C code is that of 3fbce8b, which the realflux golden
-# tests were made from (.github/workflows/realflux.yml).
+# The FLUX core this version of fluxpype is installed with. It gives the recorded realflux golden answers byte for byte
+# (.github/workflows/install.yml checks).
 CORE_REPO=https://github.com/GillySpace27/fluxon-mhd.git
-CORE_SHA=f05db7a004d720dcb37d9c94d98ed2e432279c1d
+CORE_SHA=35016740070d59c36f40204c8cd9b9d564d51d11
 FLUX_HOME=${FLUX_HOME:-$HOME/.local/flux}
 
 core=auto

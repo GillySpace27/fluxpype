@@ -35,6 +35,7 @@ PIPELINE_MODULES = (
     "Config::IniFiles",
     "Text::CSV",
     "Chart::Gnuplot",
+    "local::lib",
 )
 TRAP = (
     "Link-order trap: Perl puts -L/usr/local/lib first, so an old /usr/local/lib/libflux.a is linked "
