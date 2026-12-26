@@ -1,0 +1,75 @@
+name: install
+# Runs ./install.sh on machines that have never seen FLUX, the way a new user would, then uses the result.
+# Two old traps are set on purpose first: a stale PERL5LIB with a broken PDL in it, and an old /usr/local/lib/libflux.a.
+on:
+  pull_request:
+    branches: [ main, dev ]
+    paths:
+      - install.sh
+      - pyproject.toml
+      - fluxpype/doctor.py
+      - fluxpype/venv_perl.py
+      - .github/workflows/install.yml
+  schedule:
+    - cron: "41 6 * * 1"
+  workflow_dispatch:
+
+env:
+  JSOC_EMAIL: ""
+
+jobs:
+  install:
+    name: ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: Ubuntu 24.04, runner: ubuntu-24.04, image: "ubuntu:24.04" }
+          - { name: Ubuntu 22.04, runner: ubuntu-24.04, image: "ubuntu:22.04" }
+          - { name: Debian 12, runner: ubuntu-24.04, image: "debian:12" }
+          - { name: Debian 13, runner: ubuntu-24.04, image: "debian:13" }
+          - { name: AlmaLinux 9, runner: ubuntu-24.04, image: "almalinux:9" }
+          - { name: Ubuntu 24.04 ARM with sudo, runner: ubuntu-24.04-arm, image: "" }
+          - { name: macOS Apple silicon, runner: macos-15, image: "" }
+          - { name: macOS Intel, runner: macos-15-intel, image: "" }
+    runs-on: ${{ matrix.runner }}
+    container: ${{ matrix.image }}
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: The only things a user has first (git, and what the guide lists for other systems)
+        if: matrix.image != ''
+        run: |
+          if command -v apt-get; then
+            apt-get update && apt-get install -y git ca-certificates
+          else
+            dnf install -y epel-release
+            dnf install -y --enablerepo=crb git gcc gcc-c++ make gnuplot gsl-devel perl perl-devel perl-App-cpanminus python3.12
+          fi
+      - uses: actions/checkout@v7
+      - name: Set the traps
+        run: |
+          mkdir -p "$HOME/old-perl" && echo 'die "a stale PDL was loaded\n";' > "$HOME/old-perl/PDL.pm"
+          printf '!<arch>\n' > libflux.a
+          if [ "$(id -u)" = 0 ]; then S=; else S=sudo; fi
+          $S mkdir -p /usr/local/lib && $S mv libflux.a /usr/local/lib/libflux.a
+          echo "PERL5LIB=$HOME/old-perl" >> "$GITHUB_ENV"
+      - name: Install
+        run: time ./install.sh
+      - name: Log of the core build
+        if: failure()
+        run: tail -n 300 ~/.local/flux/install.log
+      - name: Installing again keeps what is there
+        run: time ./install.sh
+      - name: The whole pipeline script loads, without activating the environment
+        run: .venv/bin/perl -Ifluxpype -Ifluxpype/science -c fluxpype/science/magnetogram2wind.pdl
+      - name: The real FLUX tests
+        env:
+          # The core commit in install.sh has the C code of the commit the goldens name.
+          FLUXON_MHD_SHA: 3fbce8b8001d8eb643455b8978f922bc5cb0da31
+        run: |
+          .venv/bin/pip install -q pytest pytest-cov
+          source .venv/bin/activate
+          python -m pytest -q -m realflux tests/realflux -rs

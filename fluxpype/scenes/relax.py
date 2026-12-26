@@ -18,7 +18,7 @@ cycles" rule fires at turning points, and "flat 10 either side" passes a plateau
 arcade held for 30 cycles, then fell 34 %); this rule passes neither. It can only say the numbers stopped moving
 within this run, not that they are physically right or that a longer run would not move them.
 
-FLUX needs its own Perl (the one that can `use Flux`): `--perl` or `$FLUX_PERL`, else `perl` on PATH. FLUX's
+FLUX needs its own Perl (the one that can `use Flux`): `--perl` or `$FLUX_PERL`, else the .venv's or PATH's `perl`. FLUX's
 Perl objects often crash when the process exits (SIGSEGV after all output is written); the driver prints `DONE`
 first, and a crash after `DONE` is not treated as a failure.
 
@@ -114,7 +114,9 @@ def parse_line(line: str) -> Optional[Dict]:
 
 
 def find_perl(perl: Optional[str] = None) -> str:
-    return perl or os.environ.get("FLUX_PERL") or "perl"
+    from ..venv_perl import default_perl
+
+    return perl or os.environ.get("FLUX_PERL") or default_perl()
 
 
 # Which FLUX build ran: relaxed worlds depend on the PDL version (audit A6-03), so a result is only comparable with

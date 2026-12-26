@@ -21,6 +21,21 @@ def _run(cmd):
 
 
 O2_MAKE = 'make everything CFLAGS="-I../include -g -fPIC -O2"'
+INSTALL = "run ./install.sh in the fluxpype checkout (it installs PDL and FLUX; add --core to rebuild them)"
+# Perl modules the pipeline loads beyond PDL, Flux and Inline; without one, a run dies partway, at the stage using it.
+PIPELINE_MODULES = (
+    "PDL::Graphics::Gnuplot",
+    "PDL::GSL::INTEG",
+    "PDL::GSL::INTERP",
+    "Math::RungeKutta",
+    "Math::Interpolate",
+    "Math::Interpolator",
+    "Parallel::ForkManager",
+    "List::MoreUtils",
+    "Config::IniFiles",
+    "Text::CSV",
+    "Chart::Gnuplot",
+)
 TRAP = (
     "Link-order trap: Perl puts -L/usr/local/lib first, so an old /usr/local/lib/libflux.a is linked "
     "silently instead of the new one; remove it first, or install to /usr/local"
@@ -59,9 +74,17 @@ def _config_fl_prefix():
         return ""
 
 
+def _loaded_prefix():
+    """The prefix of the Flux.pm that loads (PREFIX/lib/perl5/<arch>/Flux.pm, as install.sh lays it out), or ''."""
+    perl = _flux_perl() or shutil.which("perl")
+    code, out = _run([perl, "-MFlux", "-e", "print $INC{'Flux.pm'}"]) if perl else (1, "")
+    head, sep, _ = out.splitlines()[-1].partition("/lib/perl5/") if code == 0 and out else ("", "", "")
+    return head if sep else ""
+
+
 def _prefixes():
     out = []
-    for p in (os.environ.get("FL_PREFIX", ""), _config_fl_prefix()):
+    for p in (os.environ.get("FL_PREFIX", ""), _loaded_prefix(), _config_fl_prefix()):
         p = os.path.expanduser(str(p).split("#")[0].strip())
         if p and p not in out:
             out.append(p)
@@ -134,6 +157,12 @@ def _flux_perl():
         return None
 
 
+def flux_loads():
+    """True when the Perl that jobs run loads both PDL and Flux; install.sh builds the core when this is False."""
+    perl = _flux_perl() or shutil.which("perl")
+    return bool(perl) and _run([perl, "-MPDL", "-MFlux", "-e", "1"])[0] == 0
+
+
 def checks():
     """Yield (name, ok, detail, fix) for each prerequisite; ok=None is a warning, not a failure."""
     v = sys.version_info[:2]
@@ -153,14 +182,14 @@ def checks():
     )
 
     code, out = _run([perl, "-MPDL", "-e", "print $PDL::VERSION"]) if perl else (1, "")
-    yield ("PDL", code == 0, out.splitlines()[-1] if out else "", "cpanm PDL (see fluxon-mhd/doc)")
+    yield ("PDL", code == 0, out.splitlines()[-1] if out else "", INSTALL)
 
     code, out = _run([perl, "-MFlux", "-e", "print $INC{'Flux.pm'}"]) if perl else (1, "")
     yield (
         "Flux (FLUX core)",
         code == 0,
         (out.splitlines()[-1] if code == 0 else out.splitlines()[0]) if out else "",
-        "build fluxon-mhd: cd fluxon-mhd && make everything (see fluxon-mhd/doc); "
+        f"{INSTALL}; "
         "if it says 'Permission denied' or names another user's path, remove stale PERL5LIB "
         "entries from your shell rc file",
     )
@@ -179,6 +208,18 @@ def checks():
         f"Inline::C {out.splitlines()[-1]}" if code == 0 else (out.split(" (@INC")[0].splitlines()[0] if out else ""),
         "cpanm Inline::C Inline::Pdlpp, using the cpanm of the same Perl that `perl` resolves to "
         "(e.g. `perl $(which cpanm) Inline::C`); a C compiler (Xcode CLT) is also required",
+    )
+
+    code, out = (
+        _run([perl, "-e", 'for (@ARGV) { eval "require $_; 1" or print "$_ " }', *PIPELINE_MODULES])
+        if perl
+        else (1, "")
+    )
+    yield (
+        "pipeline Perl modules",
+        code == 0 and not out,
+        f"missing: {out}" if out else "all load",
+        f"{INSTALL}, or `perl $(which cpanm) MODULE` with the cpanm of the same Perl",
     )
 
     gp = shutil.which("gnuplot")

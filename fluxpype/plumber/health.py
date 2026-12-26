@@ -85,7 +85,8 @@ def local_backend_checks(backend, sched) -> List[Dict[str, str]]:
             "supports events, task selection and timeouts" if not missing else "too old; missing " + ", ".join(missing),
         )
     )
-    perl = shutil.which("perl", path=env.get("PATH"))
+    # A job's PATH starts with its own Python's folder (config_runner.py), where install.sh links FLUX's Perl.
+    perl = shutil.which("perl", path=os.path.dirname(py) + os.pathsep + env.get("PATH", ""))
     if not perl:
         out.append(check("perl", "Perl with PDL", "fail", "no perl on Plumber's PATH"))
     else:
