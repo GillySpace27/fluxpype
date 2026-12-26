@@ -61,6 +61,7 @@ jobs:
           $S mkdir -p /usr/local/lib && $S mv libflux.a /usr/local/lib/libflux.a
           echo "PERL5LIB=$HOME/old-perl" >> "$GITHUB_ENV"
       - name: Install
+        timeout-minutes: 35
         run: time ./install.sh
       - name: Log of the core build
         if: failure()
@@ -70,6 +71,7 @@ jobs:
       - name: The whole pipeline script loads, without activating the environment
         run: .venv/bin/perl -Ifluxpype -Ifluxpype/science -c fluxpype/science/magnetogram2wind.pdl
       - name: The real FLUX tests
+        timeout-minutes: 6
         env:
           # The core commit in install.sh has the C code of the commit the goldens name.
           FLUXON_MHD_SHA: 3fbce8b8001d8eb643455b8978f922bc5cb0da31
@@ -87,4 +89,4 @@ jobs:
               subprocess.run([relax.find_perl(), "-"], input=relax.PROVENANCE_PROBE, text=True)
               sys.exit("the tests would skip: the probe above cannot load FLUX")
           EOF
-          python -m pytest -q -m realflux tests/realflux -rs
+          python -X faulthandler -m pytest -v --durations=5 -o faulthandler_timeout=150 -m realflux tests/realflux -rs
