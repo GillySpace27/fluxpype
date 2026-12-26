@@ -52,11 +52,13 @@ def test_doctor_names_the_missing_pipeline_modules(monkeypatch, tmp_path):
     assert row == (False, "missing: Text::CSV Math::RungeKutta")
 
 
-def test_doctor_finds_libflux_beside_the_flux_pm_that_loads(monkeypatch, tmp_path):
+def test_doctor_judges_the_libflux_that_install_sh_linked(monkeypatch, tmp_path):
     fake = _fake_perl(tmp_path, f"printf {tmp_path}/flux/lib/perl5/arch/Flux.pm")
     lib = tmp_path / "flux" / "lib" / "libflux.a"
     lib.parent.mkdir(parents=True)
     lib.write_bytes(b"")
+    (tmp_path / "flux" / "bin").mkdir()
+    (tmp_path / "flux" / "bin" / "flux-perl").write_text("")
     monkeypatch.setattr(doctor, "_flux_perl", lambda: fake)
-    assert str(lib) in doctor._libflux_candidates()
+    assert doctor._libflux_candidates() == [str(lib)]
     assert doctor.flux_loads()

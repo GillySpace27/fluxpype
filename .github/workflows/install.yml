@@ -14,6 +14,10 @@ on:
     - cron: "41 6 * * 1"
   workflow_dispatch:
 
+concurrency:
+  group: install-${{ github.ref }}
+  cancel-in-progress: true
+
 env:
   JSOC_EMAIL: ""
 
@@ -72,4 +76,15 @@ jobs:
         run: |
           .venv/bin/pip install -q pytest pytest-cov
           source .venv/bin/activate
+          # Those tests skip when FLUX is not found, which here would hide a failed install.
+          python - <<'EOF'
+          import subprocess
+          import sys
+          from fluxpype.scenes import relax
+          got = relax.provenance()
+          print(got)
+          if not got:
+              subprocess.run([relax.find_perl(), "-"], input=relax.PROVENANCE_PROBE, text=True)
+              sys.exit("the tests would skip: the probe above cannot load FLUX")
+          EOF
           python -m pytest -q -m realflux tests/realflux -rs

@@ -84,7 +84,7 @@ def _loaded_prefix():
 
 def _prefixes():
     out = []
-    for p in (os.environ.get("FL_PREFIX", ""), _loaded_prefix(), _config_fl_prefix()):
+    for p in (os.environ.get("FL_PREFIX", ""), _config_fl_prefix()):
         p = os.path.expanduser(str(p).split("#")[0].strip())
         if p and p not in out:
             out.append(p)
@@ -92,7 +92,13 @@ def _prefixes():
 
 
 def _libflux_candidates():
-    """libflux.a paths in the order Perl links them: /usr/local/lib first, then $FL_PREFIX, then config fl_prefix."""
+    """libflux.a paths in the order Perl links them: /usr/local/lib first, then $FL_PREFIX, then config fl_prefix.
+
+    A core built by install.sh links its own by full path, so for that one it is the only candidate.
+    """
+    own = _loaded_prefix()
+    if own and os.path.isfile(os.path.join(own, "bin", "flux-perl")):
+        return [os.path.join(own, "lib", "libflux.a")]
     dirs = ["/usr/local/lib"] + [os.path.join(p, "lib") for p in _prefixes()]
     out = []
     for d in dirs:
