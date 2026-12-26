@@ -20,7 +20,7 @@ def _run(cmd):
         return 1, str(e)
 
 
-O2_MAKE = 'make everything CFLAGS="-I../include -g -fPIC -O2"'
+O2_MAKE = "make everything OPT=-O2"
 INSTALL = "run ./install.sh in the fluxpype checkout (it installs PDL and FLUX; add --core to rebuild them)"
 # Perl modules the pipeline loads beyond PDL, Flux and Inline; without one, a run dies partway, at the stage using it.
 PIPELINE_MODULES = (
@@ -232,6 +232,8 @@ def checks():
     )
 
     gp = shutil.which("gnuplot")
+    if gp is None and perl:  # install.sh's perl adds the folder of the gnuplot it was built with
+        gp = shutil.which("gnuplot", path=_run([perl, "-e", "print $ENV{PATH}"])[1])
     yield ("gnuplot", gp is not None, gp or "not found", "brew install gnuplot (or conda install gnuplot)")
 
     try:

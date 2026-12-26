@@ -63,3 +63,13 @@ def test_doctor_judges_the_libflux_that_install_sh_linked(monkeypatch, tmp_path)
     assert doctor._libflux_candidates() == [str(lib)]
     assert doctor.libflux_check() == (True, f"{lib}: built by install.sh", "")
     assert doctor.flux_loads()
+
+
+def test_doctor_finds_the_gnuplot_that_only_the_job_perl_has(monkeypatch, tmp_path):
+    (tmp_path / "gnuplot").write_text("#!/bin/sh\n")
+    (tmp_path / "gnuplot").chmod(0o755)
+    fake = _fake_perl(tmp_path, f'case "$*" in *PATH*) printf /nowhere:{tmp_path};; *) echo 1.0;; esac')
+    monkeypatch.setattr(doctor, "_flux_perl", lambda: fake)
+    monkeypatch.setenv("PATH", "/bin-without-gnuplot")
+    row = {name: (ok, detail) for name, ok, detail, _ in doctor.checks()}["gnuplot"]
+    assert row == (True, str(tmp_path / "gnuplot"))
