@@ -19,7 +19,7 @@ cd "$(dirname "$0")"
 # The FLUX core this version of fluxpype is installed with. Its C code is that of 3fbce8b, which the realflux golden
 # tests were made from (.github/workflows/realflux.yml).
 CORE_REPO=https://github.com/GillySpace27/fluxon-mhd.git
-CORE_SHA=7e0084cc8375a7b15ae840c83e2cb7b53b0d46b3
+CORE_SHA=f05db7a004d720dcb37d9c94d98ed2e432279c1d
 FLUX_HOME=${FLUX_HOME:-$HOME/.local/flux}
 
 core=auto
