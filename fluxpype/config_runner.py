@@ -129,7 +129,7 @@ def run_pdl_script(rotation, fluxon_count, adaptation, method):
         logging.warning("PERL5LIB environment variable is not set. Execution may fail.")
 
     command = [
-        "perl",
+        "/opt/homebrew/bin/perl",
         run_script_path,
         str(rotation),
         str(fluxon_count),
