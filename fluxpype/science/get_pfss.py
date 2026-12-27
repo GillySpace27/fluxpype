@@ -417,6 +417,7 @@ def get_regular_pfss2(configs=None):
     seeds = SkyCoord(lon.ravel(), lat.ravel(), r, frame=pfss_output.coordinate_frame)
 
     print('Tracing field lines...')
+    1/0
     tracer = tracing.FortranTracer(max_steps=3000)
     field_lines = tracer.trace(seeds, pfss_output)
     print('Finished tracing field lines')

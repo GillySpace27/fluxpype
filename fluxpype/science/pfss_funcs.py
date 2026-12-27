@@ -503,8 +503,9 @@ def trace_lines(output, f_vars, open_path, closed_path, adapt):
     skip_num = 0
     timeout_num = 0
     for i, coords in enumerate(tqdm(zip(f_lon, f_lat),
-                            desc="Tracing Field Lines", total=len(f_lat))):
+                            desc="Tracing da Field Lines", total=len(f_lat))):
         try:
+            print(i)
             output, fl_open, fl_closed, flnum_open, flnum_closed, tracer = trace_each_single(
                 coords, i, output, fl_open, fl_closed, flnum_open, flnum_closed, tracer, r0, f_sgn, adapt)
         except timeout_decorator.TimeoutError:
@@ -676,7 +677,7 @@ from multiprocessing import Pool
 import timeout_decorator
 from functools import partial
 
-# @timeout_decorator.timeout(5)
+@timeout_decorator.timeout(5)
 def trace_each_OLD(coords, r0, adapt, output):
     i, this_flon, this_flat, f_sgn = coords
     fl_open = []
@@ -798,7 +799,7 @@ def trace_lines_parallel_OLD(pfss_output, f_vars, open_path, closed_path, adapt)
 
     seeds = SkyCoord(f_lon.ravel(), f_lat.ravel(), r0, frame=pfss_output.coordinate_frame)
 
-    print('Tracing field lines...')
+    print('Tracing the field lines...')
     tracer = tracing.FortranTracer(max_steps=3000)
     field_lines = tracer.trace(seeds, pfss_output)
     print('Finished tracing field lines')
