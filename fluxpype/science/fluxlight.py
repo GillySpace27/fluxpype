@@ -54,8 +54,8 @@ def light_figs():
     matplotlib.rcParams["text.usetex"] = False
 
 
-keynote_figs()
-# light_figs()
+# keynote_figs()
+light_figs()
 
 
 # Load the flux world data
@@ -65,7 +65,7 @@ keynote_figs()
 # def_world_file = "/Users/cgilbert/vscode/fluxons/fluxpype/fluxpype/data/batches/Relaxation_Troubleshooting/data/cr2229/world/cr2229_f400_hmi.flux"
 def_world_file = "/Users/cgilbert/vscode/fluxons/fluxpype/fluxpype/data/batches/fluxlight/data/cr2150/world/cr2150_f1000_hmi_relaxed_s300.flux"
 def_method = "fluxel"  # "voronoi" or "soft_voronoi" or "fluxel" or "vertex"
-def_influence_length = 1.0
+def_influence_length = 0.05  # NB: 1.0 saturates the fluxel enhancement and erases all magnetic structure
 def_nz = 301
 def_nxy = 301
 def_fov = 215.0
