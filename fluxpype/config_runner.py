@@ -130,8 +130,10 @@ def display_splash_screen(configs, log_path=None):
 
 
 def _perl(configs):
-    """The Perl every job stage uses: config.ini `flux_perl` if set, else the first `perl` on PATH."""
-    return os.path.expanduser(configs.get("flux_perl") or "perl")
+    """The Perl every job stage uses: config.ini `flux_perl`, else the one install.sh put in this .venv, else PATH's."""
+    from fluxpype.venv_perl import default_perl
+
+    return os.path.expanduser(configs.get("flux_perl") or default_perl())
 
 
 def _check_pdl_available(perl="perl"):
@@ -154,11 +156,8 @@ def _check_pdl_available(perl="perl"):
     msg = (
         "PDL (Perl Data Language) is not available. The magnetogram2wind pipeline requires PDL.\n"
         f"Reason: {err}\n\n"
-        "Install PDL with one of:\n"
-        "  • Conda (recommended if you use conda):  conda install -c conda-forge perl-pdl\n"
-        "  • System Perl:  cpanm PDL   or  cpan PDL\n"
-        "  • If cpanm fails on Module::Build:  cpanm --force Module::Build  then  cpanm PDL\n"
-        "  • Or use a Perl where PDL is already installed and set PERL5LIB if needed."
+        "Run ./install.sh in the fluxpype checkout: it installs PDL and FLUX.\n"
+        "Or, to use a Perl that already has them, set flux_perl in config.ini."
     )
     return False, msg
 

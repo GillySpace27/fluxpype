@@ -28,6 +28,9 @@ parentheses.
 
 ### Added
 
+- `./install.sh` installs the FLUX core too, on Ubuntu, Debian and macOS (Intel Macs: with conda), and links a `perl` with FLUX on its path into
+  `.venv`; a working FLUX is kept. `flux-doctor` checks the Perl modules the pipeline loads, and CI runs the install on
+  clean machines.
 - `flux_seed` setting: `0` fixed (default), `jd` from the Julian date, or an integer; sets the FLUX Perl seeds and logs
   them (A1-05, #122).
 - FLUXlight vs AIA side-by-side compare view, `GET /api/tasks/{id}/compare` and MCP `get_comparison` (A4-03, #114).
