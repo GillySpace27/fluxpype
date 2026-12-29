@@ -33,7 +33,7 @@ use lib "$FindBin::Bin/..";  # Adds the parent directory
 # block leaves a marked worker through POSIX::_exit); a worker has already handed its result to the parent by then.
 use flux_api qw(fork_child);
 
-use gen_fluxon_tflow       qw(gen_fluxon_tflow);
+use gen_fluxon_tflow       qw(gen_fluxon_tflow sound_speed);
 use gen_fluxon_schonflow   qw(gen_fluxon_schonflow);
 use gen_fluxon_wsaflow     qw(gen_fluxon_wsaflow do_image_plot);
 use gen_fluxon_cranmerflow qw(gen_fluxon_cranmerflow);
@@ -269,7 +269,11 @@ sub map_fluxon_flow_parallel_master {
         # Combine all rows into a 2D PDL array
         our $expansion_array = cat(@rows);
     }
-    elsif ($flow_method =~ /^(parker|schonfeld|psw|ghosts)$/ ) {
+    elsif ($flow_method eq "parker") {
+        # Checks the setting too, so a bad temperature stops the stage here instead of failing in every worker
+        printf "     Sound speed: %.1f km/s\n", sound_speed($configs{wind_temperature});
+    }
+    elsif ($flow_method =~ /^(schonfeld|psw|ghosts)$/ ) {
         # No special precomputation needed (assuming these exist).
     }
     else {
@@ -284,6 +288,7 @@ sub map_fluxon_flow_parallel_master {
 
     my $iteration_count = -1;
     my @results;
+    my @no_solution;    # fluxon ids with no wind; workers cannot count these, only the parent sees them all
 
     # Set up parallel manager
     my $fork_manager = Parallel::ForkManager->new($max_processes, $temp_dir);
@@ -292,7 +297,10 @@ sub map_fluxon_flow_parallel_master {
     $fork_manager->run_on_finish(sub {
         $iteration_count++;
         my ($pid, $exit_code, $ident, $exit_signal, $core_dump, $result) = @_;
-        return if $exit_code != 0;   # The child died or was killed?
+        if ($exit_code || $exit_signal || !$result) {    # no solution, or the child died or was killed
+            push(@no_solution, $ident);
+            return;
+        }
 
         push(@results, $result);
 
@@ -318,11 +326,9 @@ sub map_fluxon_flow_parallel_master {
         }
     });
 
-    our $failed = 0;
-
     # Launch parallel tasks
-    for my $fluxon_id (0 .. $max_fluxon_id - 1) {
-        $fork_manager->start and next;  # child will skip
+    for my $fluxon_id (0 .. $max_fluxon_id) {
+        $fork_manager->start($fluxon_id) and next;  # child will skip
         fork_child();
         $SIG{__WARN__} = sub { warn @_ unless $_[0] =~ /^\s*\(in cleanup\) PDL::Graphics::Gnuplot: subproc died/ };
 
@@ -340,7 +346,7 @@ sub map_fluxon_flow_parallel_master {
                     = gen_fluxon_wsaflow($fluxon, $distance_array_degrees, $expansion_array, $fluxon_id);
             }
             elsif ($flow_method eq 'parker') {
-                ($r_vr_scaled, $r_fr_scaled, $thetas, $phis) = gen_fluxon_tflow($fluxon);
+                ($r_vr_scaled, $r_fr_scaled, $thetas, $phis) = gen_fluxon_tflow($fluxon, { temperature => $configs{wind_temperature} });
             }
             elsif ($flow_method eq 'schonfeld') {
                 ($r_vr_scaled, $r_fr_scaled, $thetas, $phis) = gen_fluxon_schonflow($fluxon);
@@ -371,7 +377,6 @@ sub map_fluxon_flow_parallel_master {
             our $rn;
 
             if (!defined $r_vr_scaled) {
-                $failed++;
                 $fork_manager->finish(1);
             }
             else {
@@ -415,7 +420,6 @@ sub map_fluxon_flow_parallel_master {
         } or do {
             my $error = $@ || 'Unknown error';
             warn "Error processing fluxon $fluxon_id: $error";
-            $failed++;
             $fork_manager->finish(1);
         };
     }
@@ -427,9 +431,12 @@ sub map_fluxon_flow_parallel_master {
     my $new_results_dir = File::Spec->catdir($output_dir, "full_velocity_profiles");
     make_path($new_results_dir) unless -d $new_results_dir;
 
-    if ($failed) {
-        print "\n$failed fluxons failed to converge.\n";
+    if (@no_solution) {
+        @no_solution = sort { $a <=> $b } @no_solution;
+        print "\nWARNING: " . @no_solution . " of " . ($max_fluxon_id + 1) . " open fluxons have no $flow_method wind solution ",
+              "and are left out of the wind file: @no_solution\n";
     }
+    die "No open fluxon has a $flow_method wind solution\n" unless @results;
 
     # Build final CSV filename
     my $results_file = File::Spec->catfile($new_results_dir, "results_${flow_method}_full_velocity.dat");

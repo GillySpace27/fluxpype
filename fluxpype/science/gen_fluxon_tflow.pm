@@ -1,212 +1,203 @@
 =head1 NAME
 
-gen_fluxon_tflow - Generate Transonic Solar Wind Solution for a Given Fluxon
-
-=cut
-
-# package gen_fluxon_flow;
-
-
-package gen_fluxon_tflow;
-use strict;
-use warnings;
-use Exporter qw(import);
-use lib "fluxpype/science";
-use local::lib;
-our @EXPORT_OK = qw(gen_fluxon_tflow);
-use gen_fluxon_flow qw(gen_fluxon_flow);
-
-use PDL::NiceSlice;
-use PDL::Options;
-$PDL::verbose = 0;
-
+gen_fluxon_tflow - Transonic (Parker) solar wind solution for a given fluxon
 
 =head1 SYNOPSIS
 
-This function iteratively generates a transonic solar wind solution for a given fluxon using a clever method to find the ideal solution.
+    use gen_fluxon_tflow qw(gen_fluxon_tflow);
+    my ($r_vr_scaled, $r_fr_scaled, $theta, $phi) = gen_fluxon_tflow($fluxon, { temperature => 2e6 });
 
 =head1 DESCRIPTION
 
-The function takes a fluxon and optional user-defined settings as input. It returns a set of PDL arrays representing the final fluxon array, fluxon radius, and magnetic field components (theta and phi).
+Isothermal, steady flow along a flux tube of area A(r) obeys the energy equation
 
-If the fluxon is either doubly open, doubly closed, or labeled as a plasmoid, the function returns undef.
+    M^2/2 - ln M - 1/2 = H(r) - H(rc),    H(r) = ln A(r) + G/r,    M = v/cs,    G = g0 r0 / cs^2  (r in solar radii)
 
-=head1 USAGE
+The wind that is slow at the Sun and fast far away passes M = 1 at rc, the lowest point of H. If H has several minima, only
+the lowest one works: a flow that is sonic at a higher one has no real speed near the lowest. The equation is solved directly at each
+radius, on the slow branch inside rc and the fast branch outside it, so nothing is integrated through the singularity at
+v = cs.
 
-    use gen_fluxon_tflow;
-    my ($r_vr_scaled, $r_fr_scaled, $b_theta, $b_phi) = gen_fluxon_tflow($fluxon, \%options);
+ln A is interpolated in ln r between the fluxon's vertices with a monotone cubic (PCHIP). Its slope has to be continuous: with
+straight lines the lowest H can fall on a corner at a vertex, and the speed then has an infinite slope at rc.
+
+There is no solution, and gen_fluxon_tflow returns undef, if the lowest H is at either end of the fluxon (the sonic point is not
+on it), if an area is not positive, or if the radius does not increase all the way out.
 
 =head1 OPTIONS
 
 =over 4
 
-=item * initial_temperature: Initial temperature in Kelvin. Default is 1e6.
+=item * temperature: coronal temperature in K. Default 2e6, a sound speed of 181.7 km/s.
 
-=item * sound_speed: Speed of sound based on the initial temperature. Calculated internally.
-
-=item * velocity_increment: Incremental step for velocity search. Default is 25 km/s.
+=item * steps: number of radial steps in the returned profile. Default 500.
 
 =back
-
-=head1 DEPENDENCIES
-
-This module depends on the following Perl modules:
-
-=over 4
-
-=item * PDL::NiceSlice
-=item * PDL::Options
-
-=back
-
-=head1 DIAGNOSTICS
-
-Set the C<$verbose> flag to 1 for diagnostic output.
-
-=head1 SEE ALSO
-
-Other relevant modules and documentation.
 
 =cut
 
-=head2 gen_fluxon_tflow
+package gen_fluxon_tflow;
+use strict;
+use warnings;
+use Exporter qw(import);
+our @EXPORT_OK = qw(gen_fluxon_tflow parker_wind sound_speed);
 
-    gen_fluxon_tflow($fluxon, \%options)
+use local::lib;
+use PDL;
+use PDL::NiceSlice;
+use PDL::ImageND;    # convolveND
 
-Generates a transonic solar wind solution for a given fluxon.
+use constant { G0 => 280, R0 => 696e6, DEFAULT_TEMPERATURE => 2e6 };    # m/s^2, m, K
+use constant SAMPLES => 32;    # per segment, to find which dip of H is the lowest
 
-=head3 Parameters
+=head2 sound_speed($temperature)
 
-=over 4
-
-=item * C<$fluxon>: A hash reference representing the fluxon.
-
-=item * C<\%options> (optional): A hash reference for user-defined settings.
-
-=back
-
-=head3 Returns
-
-Returns a list containing the final fluxon array, fluxon radius, and magnetic field components (theta and phi). Returns C<undef> if the fluxon is either doubly open, doubly closed, or labeled as a plasmoid.
-
-=head3 Example
-
-    my ($r_vr_scaled, $r_fr_scaled, $b_theta, $b_phi) = gen_fluxon_tflow($fluxon);
+Isothermal sound speed in km/s of fully ionized hydrogen (mean molecular weight 0.5). Dies unless the temperature is a positive number.
 
 =cut
 
+sub sound_speed {
+    my $temperature = shift // DEFAULT_TEMPERATURE;
+    die "wind temperature must be a positive number of kelvin, not '$temperature'\n"
+        unless $temperature =~ /^\s*\+?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?\s*$/ && $temperature > 0;
+    return sqrt(1.381e-23 * $temperature / 0.5 / 1.673e-27) / 1e3;
+}
 
-my $verbose = 0;
-sub gen_fluxon_tflow {
-    my $fluxon = shift;
-    my $user_options = shift // {};
+# Slopes of the monotone cubic through ($x, $y): Fritsch and Butland's weighted harmonic mean inside, one-sided at the ends, as in
+# SciPy's PchipInterpolator.
+sub _pchip_slopes {
+    my ($x, $y) = @_;
+    my $h = $x(1:-1) - $x(0:-2);
+    my $d = ($y(1:-1) - $y(0:-2)) / $h;
+    return $d((0)) * ones(2) if $x->nelem == 2;
+    my ($h0, $h1, $d0, $d1) = ($h(0:-2), $h(1:-1), $d(0:-2), $d(1:-1));
+    my ($w0, $w1) = (2 * $h1 + $h0, $h1 + 2 * $h0);
+    my $inner = zeroes($h0);    # flat where the slope changes sign
+    my $k = which($d0 * $d1 > 0);
+    $inner->index($k) .= (($w0 + $w1) / ($w0 / $d0 + $w1 / $d1))->index($k);
+    my $end = sub {
+        my ($ha, $hb, $da, $db) = @_;
+        my $s = ((2 * $ha + $hb) * $da - $ha * $db) / ($ha + $hb);
+        return $s * $da <= 0 ? 0 : $da * $db <= 0 && abs($s) > 3 * abs($da) ? 3 * $da : $s;
+    };
+    return pdl(&$end(map { $_->sclr } $h(0), $h(1), $d(0), $d(1)))->append($inner)
+        ->append(&$end(map { $_->sclr } $h(-1), $h(-2), $d(-1), $d(-2)));
+}
 
-    # Check if the start and end points of the fluxon are open
-    my $is_start_open = ($fluxon->{fc_start}->{label} == -1);
-    my $is_end_open = ($fluxon->{fc_end}->{label} == -2);
-    my $transonic_velocity = 0;
+# Value and slope at $at of the cubic through ($x, $y) with slopes $s
+sub _pchip {
+    my ($x, $y, $s, $at) = @_;
+    my $i = ($at->vsearch_bin_inclusive($x))->clip(0, $x->nelem - 2);
+    my $h = $x->index($i + 1) - $x->index($i);
+    my $t = ($at - $x->index($i)) / $h;
+    my ($y0, $dy, $s0, $s1) = ($y->index($i), $y->index($i + 1) - $y->index($i), $h * $s->index($i), $h * $s->index($i + 1));
+    my ($a, $b) = (3 * $dy - 2 * $s0 - $s1, $s0 + $s1 - 2 * $dy);
+    return ($y0 + $t * ($s0 + $t * ($a + $t * $b)), ($s0 + $t * (2 * $a + $t * 3 * $b)) / $h);
+}
 
-    # If the fluxon is labeled as a plasmoid, or if both ends are open, return undefined
-    return undef if($fluxon->{plasmoid} || ($is_start_open + $is_end_open != 1));
+=head2 parker_wind($r, $fr, $cs, $steps)
 
-    # Flag for plotting while diagnosing things
-    my $should_plot = 0;
+Solve the wind on a tube with expansion factor $fr (area / r^2, any scale) at radii $r (solar radii), for sound speed $cs (km/s).
+Returns ($radius, $speed in km/s, $critical_radius) on $steps + 1 even radii, or an empty list if there is no solution.
 
-    # Define any other required quantities
-    my $initial_temperature = 1e6;
-    my $sound_speed = sqrt(2 * 1.381e-23 * $initial_temperature / 0.5 / 1.673e-27) / 1e3;
-    my $velocity_increment = 20;
+=cut
 
-    # Define an initial lower bound with a breeze solution
-    my $lower_velocity_bound = 20;
-    my $upper_velocity_bound = 200;
+sub parker_wind {
+    my ($r, $fr, $cs, $steps) = @_;
+    return unless $r->nelem > 1 && all(isfinite($r) & isfinite($fr)) && all($r > 0) && all($fr > 0) && all($r(1:-1) > $r(0:-2));
 
-    (our $r_vr_scaled, my $r_fr_scaled, my $b_theta, my $b_phi) = gen_fluxon_flow($fluxon, {'v0'=>$lower_velocity_bound, 'cs'=>$sound_speed});
+    my $G    = G0 * R0 / ($cs * 1e3)**2;
+    my $ln_r = log($r);
+    my $ln_A = log($fr) + 2 * $ln_r;
 
-    if ($verbose) {print "\n\tInitial Lower Bound: $lower_velocity_bound\n";}
+    my $slope = _pchip_slopes($ln_r, $ln_A);
 
-    # Jump up in large steps to find a transonic solution, updating the lower breeze bound along the way
-    my $search_for_transonic_velocity = 1;
-    my $transonic_velocity_threshold = $lower_velocity_bound;
-    my $iterations = 0;
-    while ($search_for_transonic_velocity && $iterations < 20) {
-        $lower_velocity_bound = $transonic_velocity_threshold;
-        $transonic_velocity_threshold = $transonic_velocity_threshold + $velocity_increment;
-        ($r_vr_scaled, $r_fr_scaled, $b_theta, $b_phi) = gen_fluxon_flow($fluxon, {'v0'=>$transonic_velocity_threshold, 'cs'=>$sound_speed});
-        # print "Iteration $iterations: Transonic velocity threshold: $transonic_velocity_threshold\n";
-        $iterations += 1;
-
-        # Check for pseudo-discontinuities in the r_vr_scaled
-        my $has_pseudo_discontinuities = 0;
-        my $n_array = $r_vr_scaled->dim(1);  # Assuming $r_vr_scaled is a 2D piddle
-        for (my $i = 0; $i < $n_array - 1; $i++) {
-            my $current_value = $r_vr_scaled->slice("1,($i)")->sclr;
-            my $next_value = $r_vr_scaled->slice("1,($i+1)")->sclr;
-            if ($next_value > 1.25 * $current_value) {
-                $has_pseudo_discontinuities = 1;
-                last;
-            }
-        }
-
-        if (($has_pseudo_discontinuities == 0) && ($r_vr_scaled(1,-1) == ($r_vr_scaled(1,:)->max()))) {
-            $search_for_transonic_velocity = 0;
-            $upper_velocity_bound = $transonic_velocity_threshold;
-            if ($verbose) {print "\t\tTransonic velocity found! Range: $lower_velocity_bound to $upper_velocity_bound\n";}
-        }
-   }
-
-    # Hone in on the ideal transonic solution
-    my $iteration_count = 0;
-    while ($iteration_count < 20) {
-        # Test the mean velocity between the upper (transonic / misbehaved) and lower (breeze) bounds.
-        # Define it as the new upper or lower bound accordingly.
-        my $transonic_velocity_test = ($lower_velocity_bound + $upper_velocity_bound) / 2;
-        # Cutoff wind velocities of unusual size
-        if ($transonic_velocity_test > 800) {$upper_velocity_bound = 800;}
-        if ($transonic_velocity_test < 400) {$lower_velocity_bound = 400;}
-        $transonic_velocity_test = ($lower_velocity_bound + $upper_velocity_bound) / 2;
-
-        # Generate a wind solution with the test velocity
-        ($r_vr_scaled, $r_fr_scaled, $b_theta, $b_phi) = gen_fluxon_flow($fluxon, {'v0'=>$transonic_velocity_test, 'cs'=>$sound_speed});
-
-        # Check for pseudo-discontinuities in the r_vr_scaled
-        my $has_pseudo_discontinuities = 0;
-        my $n_array = $r_vr_scaled->dim(1);
-        for (my $i = 0; $i < $n_array - 1; $i++) {
-            my $current_value = $r_vr_scaled->slice("1,($i)")->sclr;
-            my $next_value = $r_vr_scaled->slice("1,($i+1)")->sclr;
-            if ($next_value > 1.25 * $current_value) {
-                $has_pseudo_discontinuities = 1;
-                last;
-            }
-        }
-
-        if (($has_pseudo_discontinuities == 0) && ($r_vr_scaled(1,-1) == ($r_vr_scaled(1,:)->max()))) {
-            # This was a successful try! Set the new upper bound to the test velocity.
-            $upper_velocity_bound = $transonic_velocity_test;
-
-            if ($upper_velocity_bound - $lower_velocity_bound < 1) {
-                # If the upper and lower bounds are within 1 km/s of each other, we're done!
-                $transonic_velocity = $transonic_velocity_test;
-                if ($verbose) {print "\t\t\tExact transonic velocity found! $transonic_velocity\n";}
-                last;
-            }
-        } else {
-            # This was an unsuccessful try. Set the new lower bound to the test velocity.
-            $lower_velocity_bound = $transonic_velocity_test;
-        }
-
-
-
-        $iteration_count += 1;
-        # print "\t\tIteration $iteration_count: $lower_velocity_bound, $transonic_velocity_test, $upper_velocity_bound\n";
+    # The lowest H: sample each segment, then bisect for dH/d(ln r) = 0 next to the lowest sample
+    my $fraction = sequence(SAMPLES) / SAMPLES;
+    my $try = ($ln_r(0:-2)->dummy(0) + $fraction * ($ln_r(1:-1) - $ln_r(0:-2))->dummy(0))->flat->append($ln_r(-1));
+    my ($ln_A_try) = _pchip($ln_r, $ln_A, $slope, $try);
+    my $best = ($ln_A_try + $G * exp(-$try))->minimum_ind->sclr;
+    return if $best == 0 || $best == $try->nelem - 1;    # sonic point not on the fluxon
+    my ($lo, $hi) = ($try->at($best - 1), $try->at($best + 1));
+    my $mid;
+    for (1 .. 60) {
+        $mid = ($lo + $hi) / 2;
+        my (undef, $gradient) = _pchip($ln_r, $ln_A, $slope, pdl([$mid]));
+        if ($gradient->at(0) > $G * exp(-$mid)) { $hi = $mid } else { $lo = $mid }
     }
+    my $rc = exp($mid);
+    my ($ln_A_c) = _pchip($ln_r, $ln_A, $slope, pdl([$mid]));
 
-    # Generate a wind solution with the final upper limit
-    ($r_vr_scaled, $r_fr_scaled, $b_theta, $b_phi) = gen_fluxon_flow($fluxon, {'v0'=>$transonic_velocity, 'cs'=>$sound_speed});
+    my $radius = ($r->at(0) + sequence($steps + 1) * (($r->at(-1) - $r->at(0)) / $steps))->clip($r->at(0), $r->at(-1));
+    my ($ln_A_out) = _pchip($ln_r, $ln_A, $slope, log($radius));
+    my $q = ($ln_A_out + $G / $radius - $ln_A_c->at(0) - $G / $rc)->clip(0);
 
-    # Return the final fluxon array, fluxon radius, and theta and phi
-    return ($r_vr_scaled, $r_fr_scaled, $b_theta, $b_phi);
+    # Newton's method. Both functions are convex and both starts lie on the far side of the root, so the steps only move towards it.
+    my $mach = ones($radius);
+    my $slow = which(($radius < $rc) & ($q > 0));
+    my $fast = which(($radius > $rc) & ($q > 0));
+    if ($slow->nelem) {                                # u = -ln M:  exp(-2u)/2 + u - 1/2 = q
+        my $qs = $q->index($slow);
+        my $u  = $qs + sqrt($qs);
+        for (1 .. 60) {
+            my $step = (exp(-2 * $u) / 2 + $u - 0.5 - $qs) / (1 - exp(-2 * $u));
+            $u = $u - $step;
+            last if all(abs($step) <= 1e-14 * $u);
+        }
+        $mach->index($slow) .= exp(-$u);
+    }
+    if ($fast->nelem) {                                # M^2/2 - ln M - 1/2 = q
+        my $qf = $q->index($fast);
+        my $m  = 1 + sqrt(2 * $qf);
+        for (1 .. 60) {
+            my $step = ($m**2 / 2 - log($m) - 0.5 - $qf) / ($m - 1 / $m);
+            $m = $m - $step;
+            last if all(abs($step) <= 1e-14 * $m);
+        }
+        $mach->index($fast) .= $m;
+    }
+    my $speed = $cs * $mach;
+    return unless all(isfinite($speed));
+    return ($radius, $speed, $rc);
+}
+
+=head2 gen_fluxon_tflow($fluxon, \%options)
+
+Returns (radius and speed, 2 x steps+1), (vertex radius and expansion factor, vertices x 2), and theta and phi of the vertices.
+Radii are in solar radii and speeds in km/s. Returns undef for a plasmoid, for a fluxon that is not open at exactly one end, and where there is no
+transonic solution.
+
+=cut
+
+sub gen_fluxon_tflow {
+    my ($fluxon, $opt) = @_;
+    my $start_open = ($fluxon->{fc_start}->{label} == -1);
+    my $end_open   = ($fluxon->{fc_end}->{label} == -2);
+    return undef if $fluxon->{plasmoid} || ($start_open + $end_open != 1);
+
+    # Vertex positions and areas, from the Sun outwards
+    my $xyz  = $fluxon->dump_vecs;
+    my $area = pdl(map { $_->{A} } $fluxon->vertices);
+    if ($start_open) {
+        $xyz  = $xyz(:, -1:0:-1)->sever;
+        $area = $area(-1:0:-1)->sever;
+        $area(0:-2) .= $area(1:-1)->copy;
+    }
+    my ($x, $y, $z) = map { $xyz(($_), :)->flat } 0 .. 2;
+    my $r_vertex = sqrt($x**2 + $y**2 + $z**2);
+    my $r = 0.5 * ($r_vertex + $r_vertex(1:-1)->append($r_vertex(-1)));    # where the areas are: half way to the next vertex
+
+    # Get rid of end anomalies
+    $area(0)  .= $area(1);
+    $area(-1) .= $area(-2);
+
+    # Expansion factor, smoothed slightly to remove numerical issues
+    my $fr = $area / $area((1)) * $r((1))**2 / $r**2;
+    $fr = $fr->convolveND(pdl(1, 2, 3, 2, 1) / 9, { bound => 'e' });
+
+    my ($radius, $speed) = parker_wind($r, $fr, sound_speed($opt->{temperature}), $opt->{steps} // 500);
+    return undef unless defined $speed;
+    return (cat($radius, $speed)->transpose, cat($r_vertex, $fr), acos($z / $r_vertex), atan2($y, $x));
 }
 1;
 __END__
