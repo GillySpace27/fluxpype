@@ -177,6 +177,8 @@ sub map_fluxon_flow_parallel_master {
     my @fluxons = @$fluxon_list;
 
     my $max_processes = $max_processes_arg // $concurrency;  # concurrency from config if not given
+    # Parker takes about a millisecond a fluxon, far less than starting a worker, so it runs in this process (0 = no forks)
+    my $workers = $flow_method eq 'parker' ? 0 : $max_processes;
     make_path($temp_dir) unless -d $temp_dir;
 
     # For timing
@@ -189,7 +191,7 @@ sub map_fluxon_flow_parallel_master {
     my $highest_fluxon_done = 0;
 
     # Print some info
-    print "\nINFO: Running with $max_processes Cores.\n";
+    print "\nINFO: Running with " . ($workers || 1) . " Cores.\n";
 
     # Count open vs closed fluxons
     my $num_closed_fluxons   = 0;
@@ -291,7 +293,7 @@ sub map_fluxon_flow_parallel_master {
     my @no_solution;    # fluxon ids with no wind; workers cannot count these, only the parent sees them all
 
     # Set up parallel manager
-    my $fork_manager = Parallel::ForkManager->new($max_processes, $temp_dir);
+    my $fork_manager = Parallel::ForkManager->new($workers, $temp_dir);
     $fork_manager->set_waitpid_blocking_sleep(0);    # wake when a worker ends; the default checks once a second
 
     # This runs in the parent process after each child finishes
@@ -330,8 +332,10 @@ sub map_fluxon_flow_parallel_master {
     # Launch parallel tasks
     for my $fluxon_id (0 .. $max_fluxon_id) {
         $fork_manager->start($fluxon_id) and next;  # child will skip
-        fork_child();
-        $SIG{__WARN__} = sub { warn @_ unless $_[0] =~ /^\s*\(in cleanup\) PDL::Graphics::Gnuplot: subproc died/ };
+        if ($workers) {
+            fork_child();
+            $SIG{__WARN__} = sub { warn @_ unless $_[0] =~ /^\s*\(in cleanup\) PDL::Graphics::Gnuplot: subproc died/ };
+        }
 
         eval {
             my $fluxon = $fluxons[$fluxon_id];
