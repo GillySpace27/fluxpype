@@ -292,6 +292,7 @@ sub map_fluxon_flow_parallel_master {
 
     # Set up parallel manager
     my $fork_manager = Parallel::ForkManager->new($max_processes, $temp_dir);
+    $fork_manager->set_waitpid_blocking_sleep(0);    # wake when a worker ends; the default checks once a second
 
     # This runs in the parent process after each child finishes
     $fork_manager->run_on_finish(sub {
