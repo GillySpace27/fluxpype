@@ -84,6 +84,14 @@ sub _pchip_slopes {
         ->append(&$end(map { $_->sclr } $h(-1), $h(-2), $d(-1), $d(-2)));
 }
 
+# Segment $i of that cubic as plain numbers: its start, its width, and the coefficients of t, t^2 and t^3
+sub _pchip_cubic {
+    my ($x, $y, $s, $i) = @_;
+    my $h = $x->at($i + 1) - $x->at($i);
+    my ($dy, $s0, $s1) = ($y->at($i + 1) - $y->at($i), $h * $s->at($i), $h * $s->at($i + 1));
+    return ($x->at($i), $h, $s0, 3 * $dy - 2 * $s0 - $s1, $s0 + $s1 - 2 * $dy);
+}
+
 # Value and slope at $at of the cubic through ($x, $y) with slopes $s
 sub _pchip {
     my ($x, $y, $s, $at) = @_;
@@ -119,11 +127,16 @@ sub parker_wind {
     my $best = ($ln_A_try + $G * exp(-$try))->minimum_ind->sclr;
     return if $best == 0 || $best == $try->nelem - 1;    # sonic point not on the fluxon
     my ($lo, $hi) = ($try->at($best - 1), $try->at($best + 1));
+    # Plain numbers here: a PDL call on one value costs as much as on a whole profile. The bracket spans at most two segments.
+    my $first = int(($best - 1) / SAMPLES);
+    my @segment = map { [ _pchip_cubic($ln_r, $ln_A, $slope, $_) ] } $first .. int($best / SAMPLES);
     my $mid;
     for (1 .. 60) {
         $mid = ($lo + $hi) / 2;
-        my (undef, $gradient) = _pchip($ln_r, $ln_A, $slope, pdl([$mid]));
-        if ($gradient->at(0) > $G * exp(-$mid)) { $hi = $mid } else { $lo = $mid }
+        last if $mid == $lo || $mid == $hi;    # as close as doubles get
+        my ($x0, $h, $s0, $a, $b) = @{ $segment[ @segment > 1 && $mid >= $segment[1][0] ? 1 : 0 ] };
+        my $t = ($mid - $x0) / $h;
+        if (($s0 + $t * (2 * $a + $t * 3 * $b)) / $h > $G * exp(-$mid)) { $hi = $mid } else { $lo = $mid }
     }
     my $rc = exp($mid);
     my ($ln_A_c) = _pchip($ln_r, $ln_A, $slope, pdl([$mid]));
