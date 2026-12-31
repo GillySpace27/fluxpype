@@ -33,7 +33,7 @@ except ImportError as _e:  # pragma: no cover - exercised only without the extra
     raise SystemExit(2)
 
 from . import notify, paths, proposals
-from ..scenes import checks as scene_checks, store as scene_store
+from ..scenes import design as scene_design, store as scene_store
 from .launcher import process_alive
 
 LOCAL_HOSTS = ("localhost", "127.0.0.1", "::1")
@@ -86,6 +86,16 @@ CURRENT_CALL: "contextvars.ContextVar[Tuple[str, str]]" = contextvars.ContextVar
     "flux_mcp_call", default=("", "")
 )  # id, args
 SUPERSEDES: "contextvars.ContextVar[Optional[str]]" = contextvars.ContextVar("flux_supersedes", default=None)
+
+
+def _code(resp: "httpx.Response") -> str:
+    """The server's stable error code (not_found, conflict, invalid, busy, ...), or "" from an older server."""
+    try:
+        body = resp.json()
+    except ValueError:
+        return ""
+    code = body.get("code") if isinstance(body, dict) else None
+    return code if isinstance(code, str) else ""
 
 
 def _detail(resp: "httpx.Response") -> str:
@@ -168,7 +178,8 @@ class PlumberClient:
         if resp.status_code == 403:
             raise PlumberError(f"Plumber refused the request (HTTP 403): {_detail(resp)}")
         if resp.status_code >= 400:
-            raise PlumberError(_detail(resp))
+            code = _code(resp)
+            raise PlumberError(f"{_detail(resp)} [{code}]" if code else _detail(resp))
         return resp
 
     def get(self, path: str, **params) -> Any:
@@ -383,15 +394,7 @@ def task_brief(state: dict) -> dict:
     return out
 
 
-def artifacts_of(state: dict) -> List[dict]:
-    arts = [a for a in state.get("artifacts", []) if a.get("path")]
-    return [
-        {"index": i, "name": os.path.basename(a["path"]), "kind": a.get("kind", "image"), "path": a["path"]}
-        for i, a in enumerate(arts)
-    ]
-
-
-def task_detail(state: dict) -> dict:
+def task_detail(state: dict, images: Optional[List[dict]] = None) -> dict:
     out = keep(state, *TASK_KEYS, "exit_code", "attempt", "mode", "current_stage", "outcome")
     out["elapsed_s"] = round(state["elapsed_s"], 1) if state.get("elapsed_s") is not None else None
     out["degraded"] = bool(state.get("degraded"))
@@ -403,7 +406,8 @@ def task_detail(state: dict) -> dict:
     if state.get("metrics"):
         out["metrics"] = [keep(m, "name", "value", "unit") for m in state["metrics"][:20]]
     out["failure"] = failure_of(state)
-    out["artifacts"] = artifacts_of(state)
+    out["artifacts"] = [keep(i, "index", "name", "product", "path", "headline") for i in images or []]
+    out["headline"] = state.get("headline")
     return {k: v for k, v in out.items() if v is not None}
 
 
@@ -587,6 +591,7 @@ def build_server(
         recent = []
         for r in overview.get("recent", []):
             row = keep(r, *TASK_KEYS, "exit_code", "stages_ok", "failure")
+            row["headline"] = r.get("thumb")
             recent.append(row)
         return dumps(
             {
@@ -748,7 +753,10 @@ def build_server(
 
     @tool("One task: stages (status, source, verified, elapsed), latest relaxation, warnings, artifacts.", ro, True)
     async def get_task(task_id: str) -> str:
-        return dumps(task_detail(await get(f"/api/tasks/{ident(task_id, 'task_id')}")))
+        tid = ident(task_id, "task_id")
+        state = await get(f"/api/tasks/{tid}")
+        view = await get(f"/api/tasks/{tid}/images")  # the server's list, the same one the Results tab shows
+        return dumps(task_detail(state, view.get("images")))
 
     @tool(
         "Relaxation history of a task as rows of [step, stiffness, fmax, f_av, fs_av, n_av, vertices], "
@@ -838,7 +846,8 @@ def build_server(
             finished = state.get("status") in FINISHED
             reached = finished if until == "finished" else by_id[until].get("status") not in ("pending", "running")
             if reached or finished:
-                return dumps({"still_running": False, "reached": reached, **task_detail(state)})
+                imgs = (await get(f"{path}/images")).get("images")
+                return dumps({"still_running": False, "reached": reached, **task_detail(state, imgs)})
             if time.monotonic() >= deadline:
                 return dumps(
                     {
@@ -990,31 +999,11 @@ def build_server(
         spec: Optional[Dict[str, Any]] = None, scene_id: Optional[str] = None, compare_with: Optional[str] = None
     ) -> str:
         sp = await scene_spec(spec, scene_id)
+        other = (await get(f"/api/scenes/{ident(compare_with, 'compare_with')}"))["spec"] if compare_with else None
         try:
-            made = await anyio.to_thread.run_sync(scene_store.prepare, sp)
+            return dumps(await anyio.to_thread.run_sync(scene_design.validate, sp, other, compare_with or ""))
         except scene_store.SceneError as e:
-            return dumps({"ok": False, "problem": str(e)})
-        rep = made["report"]
-        out: Dict[str, Any] = {
-            "ok": True,
-            "name": made["spec"].name,
-            "content_hash": made["spec"].content_hash(),
-            "pairing": made["spec"].pairs(),
-            "report": {
-                k: rep[k]
-                for k in ("lines", "vertices", "net_flux", "max_height", "min_line_separation", "photosphere", "lid")
-            },
-            "note": "Connectivity is hand-set and these are construction checks only; nothing here says how the world relaxes.",
-        }
-        if compare_with:
-            other = (await get(f"/api/scenes/{ident(compare_with, 'compare_with')}"))["spec"]
-            try:
-                text_b = (await anyio.to_thread.run_sync(scene_store.prepare, other))["text"]
-            except scene_store.SceneError as e:
-                raise ToolError(f"{compare_with}: {e}")
-            why = scene_checks.comparable(made["text"], text_b)
-            out["fair_pair_with"] = {"scene": compare_with, "fair": not why, "why_not": why}
-        return dumps(out)
+            raise ToolError(str(e))
 
     @tool(
         "The compiled world of a scene in brief, without saving it: header lines (photosphere, lid), the bounding box, "
@@ -1026,10 +1015,9 @@ def build_server(
     async def preview_scene(spec: Optional[Dict[str, Any]] = None, scene_id: Optional[str] = None) -> str:
         sp = await scene_spec(spec, scene_id)
         try:
-            made = await anyio.to_thread.run_sync(scene_store.prepare, sp)
+            return dumps(await anyio.to_thread.run_sync(scene_design.preview, sp))
         except scene_store.SceneError as e:
             raise ToolError(str(e))
-        return dumps({"name": made["spec"].name, "pairing": made["spec"].pairs(), **scene_checks.preview(made["text"])})
 
     @tool(
         "The result of a scene relaxation task (`task_id`) or a table of a whole scene job (`job_id`, one row per task: "
@@ -1212,25 +1200,56 @@ def build_server(
         )
 
     @tool(
-        "Fetch one of a task's image artifacts (see get_task for the list): `index` -1 is the newest. Large images "
-        "are downscaled to `max_edge` pixels when Pillow is installed.",
+        "Fetch one of a task's images (the list get_task shows, same as the Results tab): `index` -1 is the headline "
+        "image, 0 and up are positions in that list. Large images are downscaled to `max_edge` pixels when Pillow "
+        "is installed.",
         ro,
         True,
     )
     async def get_task_image(task_id: str, index: int = -1, max_edge: int = 1024) -> list:
-        state = await get(f"/api/tasks/{ident(task_id, 'task_id')}")
-        arts = artifacts_of(state)
+        tid = ident(task_id, "task_id")
+        view = await get(f"/api/tasks/{tid}/images")
+        arts = view.get("images") or []
         if not arts:
             raise ToolError("this task has no image artifacts yet")
-        if not -len(arts) <= index < len(arts):
-            raise ToolError(f"index {index} is out of range: the task has {len(arts)} artifacts (0 to {len(arts) - 1})")
-        art = arts[index]
+        if index == -1:
+            art = next((a for a in arts if a.get("headline")), arts[0])
+        elif 0 <= index < len(arts):
+            art = arts[index]
+        else:
+            raise ToolError(
+                f"index {index} is out of range: the task has {len(arts)} images (0 to {len(arts) - 1}, or -1)"
+            )
         resp = await api("GET", "/api/artifacts", {"path": art["path"]})
         data, fmt, note = await anyio.to_thread.run_sync(
             prepare_image, resp.content, os.path.splitext(art["name"])[1], clamp(max_edge, 64, 2048)
         )
-        caption = f"{state.get('id')} artifact {art['index']} of {len(arts)}: {art['name']} ({note})"
+        caption = f"{tid} image {art['index']} of {len(arts)}: {art['name']} ({note})"
         return [Image(data=data, format=fmt), cap(caption)]
+
+    @tool(
+        "How close a task's FLUXlight EUV image is to AIA, for one channel: the numbers /api/tasks/{id}/compare gives "
+        "(pixels compared, model over AIA total, median log10 ratio, log correlation, the shared WCS) and one picture, "
+        "FLUXlight | AIA | log ratio. If the AIA file is not on the machine it says so and sends the model image only; "
+        "it never makes one up.",
+        ro,
+        True,
+    )
+    async def get_comparison(task_id: str, channel: Optional[str] = None, max_edge: int = 512) -> list:
+        body = await get(
+            f"/api/tasks/{ident(task_id, 'task_id')}/compare", channel=channel, size=clamp(max_edge, 64, 1024)
+        )
+        info = {k: v for k, v in body.items() if k not in ("model", "aia", "stretch")}
+        for k in ("model", "aia"):
+            if body.get(k):
+                info[k] = {kk: v for kk, v in body[k].items() if kk != "data"}
+        out: list = [dumps(info)]
+        if body.get("available"):
+            from .compare import side_by_side_png
+
+            png = await anyio.to_thread.run_sync(side_by_side_png, body)
+            out.append(Image(data=png, format="png"))
+        return out
 
     return server
 

@@ -17,6 +17,8 @@ fluxenv_pip/
 *.json
 *.npy
 *.sav
+# realflux goldens (tests/realflux) are data files on purpose
+!tests/data/realflux/**
 
 # C extensions
 *.so
@@ -164,3 +166,6 @@ fluxpype/plumber/web/node_modules/
 !fluxpype/plumber/web/src/lib/
 !docs/gui/screenshots/
 !docs/gui/screenshots/*.png
+
+.DS_Store
+perltidy.ERR
