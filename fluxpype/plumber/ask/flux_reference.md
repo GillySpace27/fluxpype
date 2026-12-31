@@ -66,7 +66,7 @@ Sources: `repo/README.md`, `repo/doc/flux.md`, wiki `Home.md`, `User_Manual.md`,
 | Perl/PDL | `use PDL; use Flux;` objects Flux::World, ::Concentration, ::Fluxon, ::Vertex (tied hashes) | `repo/pdl/Flux` |
 | PDL autoload scripts | `simple_relaxer`, `make_world_sphere`, `fluxon_placement_hilbert`, etc. | `repo/pdl/PDL/*.pdl` |
 | Python (repo) | `rdworld.py`, `plt-world.py`, `plt-relax.py`, `vizworld.py` | `repo/py` |
-| Build | top `Makefile` targets everything/install/condaflux | `repo/Makefile` |
+| Build | `./install.sh` in fluxpype builds the core into `~/.local/flux` (fluxon-mhd's `install.sh`, `doc/install.md` on the GillySpace27 fork); `make everything FL_PREFIX=DIR PL_PREFIX=DIR OPT=-O2` by hand. In the original lowderchris repo never run `make condaflux` or `make condauninstall`: they `rm -rf` the first PERL5LIB/PDLLIB folder containing "flux" with no prompt (fixed on the fork) | `repo/Makefile` |
 
 Key Flux::World methods (World.pm POD): `read_world($f)` (`.gz` gunzipped via /tmp), `str2world($s)`,
 `write_world($f)` (`.gz` gzipped), `string`, `fluxon_ids`, `fluxons(@ids)`, `vertex_ids`, `vertices`,
@@ -89,11 +89,16 @@ Sources: fluxpype `README.md`, `pyproject.toml`, `config_runner.py`, `science/ma
 3. `make_world_from_pfss.pm` reads those with `rcols`, converts (lon,lat,r) deg via `t_spherical`, calls
    `make_world_sphere(@lines, {rmax=>199})` -> text -> `str2world` -> `write_world` to
    `world/cr<CR>_f<N>_<inst>.flux`.
-4. `relax_pfss_world.pm`: sets forces, `concurrency`, loops `simple_relaxer` (update_force[_parallel] +
+4. `relax_pfss_world.pm`: sets forces and the fork count (`relax_concurrency` when defined, else `concurrency`;
+   `science/relax_pfss_world.pm:190-192`), loops `simple_relaxer` (update_force[_parallel] +
    relax_step[_parallel]) in cycles of `do_steps`, `fix_curvature`/`fix_proximity` between cycles until
    stiffness (f_av/fs_av*100, percent) < threshold; writes `..._relaxed_s<stepnum>.flux`.
-5. Wind/flow maps (`get_wind`, `gen_fluxon_*flow.pm`), plots, then `fluxlight.py` (Thomson-scattering
-   image from the relaxed world, Python reader `open_world_python.read_flux_world`).
+5. Wind/flow maps (`get_wind`, `gen_fluxon_*flow.pm`) and wind plots run only when `do_wind_calc` is 1
+   (`magnetogram2wind.pdl:360`, `:390`; with 0 both stages show as skipped, `:382`). Then `fluxlight.py`
+   (Thomson-scattering image from the relaxed world, Python reader `open_world_python.read_flux_world`).
+   FLUXlight does not need the wind stage or a `wind/` folder: the default `light_method = fluxel` never reads
+   the wind file (`open_world_python.py:261-269`, `:1047`); only the `file` area method does and it says so.
+   FLUXlight is run when `light = 1` (`magnetogram2wind.pdl:473`).
 
 ## 2. The text `.flux` world format
 
@@ -207,7 +212,7 @@ For a hand-written file without image LINE rows, add 4 vertices and 2 fluxons to
 | `world/cr<CR>_f<N>_<inst>.flux` | initial text world | `make_world_from_pfss.pm` |
 | `world/..._relaxed_s<k>.flux` | relaxed text world | `relax_pfss_world.pm` |
 | `world/<name>.light` | **Python pickle** (protocol 4), not a FLUX format | `fluxlight.py` `do_fluxlight`: path = `.flux` replaced by `.light`; cache of `simulate_thomson_scattering` results. |
-| `light/cr<CR>_fluxlight_light_<method>_<nz>[...].png` | renders | `fluxlight.py` |
+| `light/cr<CR>_f<N>_<inst>_fluxlight_light_<method>_<nz>[...].png` (older batches: `cr<CR>_fluxlight_light_...`) | renders | `fluxlight.py` |
 | `cr<CR>_f<N>_fluxlight_world.png`, `_world_zoom.png`, `_world_zoom_{x,-x,y,-y,z,-z}.png` | matplotlib 3-D plots | `open_world_python.py` `plot_all`-style method; zoom = axes limited to +/-3 (R_sun inferred) |
 | magnetogram FITS | HMI or ADAPT synoptic, reduced by `reduce` | `get_magnetograms.py` (filenames not checked) |
 

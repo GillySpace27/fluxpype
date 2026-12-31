@@ -430,10 +430,10 @@ def test_tool_annotations(rig):
             return {t.name: t for t in (await c.list_tools()).tools}
 
     tools = anyio.run(go)
-    assert len(tools) == 29 and "trash" not in " ".join(tools) and "delete" not in " ".join(tools)
+    assert len(tools) == 30 and "trash" not in " ".join(tools) and "delete" not in " ".join(tools)
     for name in ("status", "list_profiles", "get_profile", "list_jobs", "get_job", "get_task", "get_relax_series"):
         assert tools[name].annotations.read_only_hint is True, name
-    for name in ("read_task_log", "wait_for_task", "cache_summary", "get_task_image"):
+    for name in ("read_task_log", "wait_for_task", "cache_summary", "get_task_image", "get_comparison"):
         assert tools[name].annotations.read_only_hint is True, name
     assert tools["cancel"].annotations.destructive_hint is True
     assert tools["list_proposals"].annotations.read_only_hint is True
@@ -612,17 +612,35 @@ def png_bytes(w, h):
 def test_get_task_image_returns_the_image_and_a_caption(rig, done):
     _, tid = done
     arts = rig.ok("get_task", task_id=tid)["artifacts"]
-    res = call_raw(rig, "get_task_image", task_id=tid)
+    assert arts
+    res = call_raw(rig, "get_task_image", task_id=tid)  # -1 is the headline
     assert not res.is_error
     kinds = [c.type for c in res.content]
     assert kinds == ["image", "text"] and res.content[0].mime_type == "image/png"
     assert base64.b64decode(res.content[0].data)[:4] == b"\x89PNG"
-    assert arts[-1]["name"] in res.content[1].text and f"artifact {arts[-1]['index']} of 3" in res.content[1].text
+    head = next(a for a in arts if a.get("headline"))
+    assert head["name"] in res.content[1].text and f"image {head['index']} of {len(arts)}" in res.content[1].text
     first = call_raw(rig, "get_task_image", task_id=tid, index=0)
     assert arts[0]["name"] in first.content[1].text
-    for bad in (3, -4):
+    for bad in (len(arts), -2):
         res = call_raw(rig, "get_task_image", task_id=tid, index=bad)
         assert res.is_error and "out of range" in res.content[0].text
+
+
+def test_mcp_and_http_list_the_same_images(rig, done):
+    """A4-04: get_task and GET /api/tasks/{id}/images give one list; the headline is the Results headline."""
+    _, tid = done
+    http = rig.tc.get(f"/api/tasks/{tid}/images", headers=H).json()
+    res = rig.tc.get(f"/api/tasks/{tid}/results", headers=H).json()
+    mcp = rig.ok("get_task", task_id=tid)["artifacts"]
+    assert http["images"] and [(i["index"], i["name"], i["path"]) for i in http["images"]] == [
+        (i["index"], i["name"], i["path"]) for i in mcp
+    ]
+    assert http["headline"] == res["headline"]
+    assert http["images"][0]["rel"] == res["headline"] and http["images"][0]["headline"]
+    waited = rig.ok("wait_for_task", task_id=tid)
+    assert [i["name"] for i in waited["artifacts"]] == [i["name"] for i in mcp]
+    assert rig.tc.get("/api/tasks/nope/images", headers=H).status_code == 404
 
 
 def test_get_task_image_without_artifacts_is_an_error(rig):
@@ -661,7 +679,7 @@ def test_prepare_image_downscales_with_pillow():
 def test_get_task_image_downscales_a_big_artifact_end_to_end(rig, done):
     PILImage = pytest.importorskip("PIL.Image")
     _, tid = done
-    art = rig.ok("get_task", task_id=tid)["artifacts"][-1]
+    art = next(a for a in rig.ok("get_task", task_id=tid)["artifacts"] if a.get("headline"))
     with open(art["path"], "wb") as f:
         f.write(png_bytes(2400, 1800))
     res = call_raw(rig, "get_task_image", task_id=tid, max_edge=300)
@@ -851,6 +869,37 @@ def test_the_ask_bar_proposes_a_scene_edit_and_a_person_saves_it(rig, monkeypatc
     approved = rig.tc.post(f"/api/proposals/{out['proposal_id']}/approve", headers=H)
     assert approved.status_code == 200, approved.text
     assert rig.ok("get_scene_history", scene_id="arc-v2")["versions"][-1]["author"] == "ask"
+
+
+def test_scene_validate_and_preview_routes_match_the_mcp_tools(rig):
+    for name, pairing in (("arc_a", [0, 1, 2, 3]), ("arc_b", [1, 0, 3, 2])):
+        rig.ok("create_scene", spec={"name": name, "n_lines": 4, "lid_height": 4, "pairing": pairing})
+    spec_a = rig.tc.get("/api/scenes/arc_a", headers=H).json()["spec"]
+    before = rig.tc.get("/api/scenes", headers=H).json()
+    # valid scene: same JSON as the MCP tool, with and without a fair-pair check
+    r = rig.tc.post("/api/scenes/validate", json={"spec": spec_a, "compare_with": "arc_b"}, headers=H)
+    assert r.status_code == 200 and r.json() == rig.ok("validate_scene", spec=spec_a, compare_with="arc_b")
+    assert r.json()["ok"] and r.json()["report"]["lines"] == 4 and r.json()["fair_pair_with"]["fair"] is True
+    r = rig.tc.post("/api/scenes/validate", json={"spec": spec_a}, headers=H)
+    assert r.json() == rig.ok("validate_scene", scene_id="arc_a") and "fair_pair_with" not in r.json()
+    # invalid scene: 200 with ok false and a clear problem, same as the tool
+    bad_spec = {"name": "x1", "n_lines": 3, "lid_height": 1.0}
+    bad = rig.tc.post("/api/scenes/validate", json={"spec": bad_spec}, headers=H)
+    assert bad.status_code == 200 and bad.json()["ok"] is False and "lid_height" in bad.json()["problem"]
+    assert bad.json() == rig.ok("validate_scene", spec=bad_spec)
+    assert (
+        rig.tc.post("/api/scenes/validate", json={"spec": spec_a, "compare_with": "nope"}, headers=H).status_code == 404
+    )
+    assert rig.tc.post("/api/scenes/validate", json={}, headers=H).status_code == 422
+    # preview: same JSON as the tool, and a 400 with the problem for an invalid spec
+    p = rig.tc.post("/api/scenes/preview", json={"spec": {"name": "pv", "n_lines": 3}}, headers=H)
+    assert p.status_code == 200 and p.json() == rig.ok("preview_scene", spec={"name": "pv", "n_lines": 3})
+    assert p.json()["lines"] == 3 and p.json()["rows"][0]["chord"] == 2.0 and p.json()["pairing"] == [0, 1, 2]
+    pb = rig.tc.post("/api/scenes/preview", json={"spec": bad_spec}, headers=H)
+    assert pb.status_code == 400 and "lid_height" in pb.json()["detail"]
+    # read-only: nothing was saved by any of the above, and the routes need the token
+    assert rig.tc.get("/api/scenes", headers=H).json() == before
+    assert rig.tc.post("/api/scenes/validate", json={"spec": spec_a}).status_code == 401
 
 
 def test_scene_tools_validate_preview_relax_and_read_results(rig):

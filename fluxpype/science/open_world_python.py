@@ -234,6 +234,7 @@ class FluxWorld:
         self.name = None
         self.cr = "unknown"
         self.nflx = "unknown"
+        self.inst = "unknown"
         self.areas_by_fluxon = None
         self.filename = filename or None
         self.flux_area_file = None
@@ -255,16 +256,26 @@ class FluxWorld:
             match_f = re.search(r"_f(\d+)_", filename)
             if match_f:
                 self.nflx = match_f.group(1)
+            match_i = re.search(r"_f\d+_(hmi|adapt)(?:_|\.)", filename)
+            if match_i:
+                self.inst = match_i.group(1)
 
             # The wind stage's *_radial_fr.dat is only needed by compute_cross_sectional_areas(method="file").
             # A world with no sibling wind/ folder (wind skipped, a scene, a copied world) must still load,
             # so a missing file leaves flux_area_file None and that method raises if it is ever asked for.
+            # A7-01: the file is cr{CR}_f{N}_{inst}_radial_fr.dat (or the old cr{CR}_f{N}_radial_fr.dat). Skip the sibling
+            # instrument's table, and prefer this world's own qualified name over an old-style one.
             try:
-                self.flux_area_file = [
-                    join(self.dat_dir, pp)
-                    for pp in listdir(self.dat_dir)
+                from fluxpype import names
+
+                cands = [
+                    pp
+                    for pp in sorted(listdir(self.dat_dir))
                     if (pp.endswith("_radial_fr.dat") and self.cr in pp and self.nflx in pp)
-                ][0]
+                    and names.is_this_task(pp, self.nflx, self.inst)
+                ]
+                cands.sort(key=lambda pp: names.inst_in_name(pp) is None)  # stable: qualified names first
+                self.flux_area_file = join(self.dat_dir, cands[0])
             except Exception:
                 self.flux_area_file = None
 
@@ -1659,9 +1670,9 @@ class FluxWorld:
             start_fc,
             end_fc,
             flux,
-            [start_pos[0]] + x + [end_pos[0]],
-            [start_pos[1]] + y + [end_pos[1]],
-            [start_pos[2]] + z + [end_pos[2]],
+            ([start_pos[0]] if start_pos is not None else []) + x + ([end_pos[0]] if end_pos is not None else []),
+            ([start_pos[1]] if start_pos is not None else []) + y + ([end_pos[1]] if end_pos is not None else []),
+            ([start_pos[2]] if start_pos is not None else []) + z + ([end_pos[2]] if end_pos is not None else []),
         )
         self.fluxons[new_fluxon.id] = new_fluxon
 
@@ -1696,79 +1707,16 @@ def read_flux_world(filename):
     flux_world = FluxWorld(filename)
 
     print("Parsing FLUX world data into memory...")
-    # Reading data from the file
-    with open(filename, "r") as file:
-        line_ids = []
-        line_start_fc = []
-        line_end_fc = []
-        line_flux_values = []
-        line_start_pos = []
-        line_end_pos = []
+    from fluxpype import worldio
 
-        vertex_line_ids = []
-        vertex_ids = []
-        vertex_positions = []
-        vertex_x_coords = []
-        vertex_y_coords = []
-        vertex_z_coords = []
-
-        for line in file:
-            tokens = line.strip().split()
-            if not tokens:
-                continue
-            if tokens[0] == "NEW":
-                flux_world.add_flux_concentration(
-                    int(tokens[1]), float(tokens[2]), float(tokens[3]), float(tokens[4]), float(tokens[5])
-                )
-            elif tokens[0] == "LINE":
-                if int(tokens[1]) > 0:
-                    line_ids.append(int(tokens[1]))
-                    line_start_fc.append(int(tokens[4]))
-                    line_end_fc.append(int(tokens[5]))
-                    line_flux_values.append(float(tokens[6]))
-                    line_start_pos.append([float(tokens[7]), float(tokens[8]), float(tokens[9])])
-                    line_end_pos.append([float(tokens[10]), float(tokens[11]), float(tokens[12])])
-            elif tokens[0] == "VERTEX":
-                vertex_line_ids.append(int(tokens[1]))
-                vertex_ids.append(int(tokens[2]))
-                vertex_positions.append(int(tokens[3]))
-                vertex_x_coords.append(float(tokens[4]))
-                vertex_y_coords.append(float(tokens[5]))
-                vertex_z_coords.append(float(tokens[6]))
-            elif "VNEIGHBOR" in tokens[0]:
-                break
+    parsed = worldio.read(filename)
+    for fc in parsed.concentrations:
+        flux_world.add_flux_concentration(*fc)
 
     print("Finished parsing file lines. Creating fluxon objects...")
 
-    line_ids = np.array(line_ids)
-    line_start_fc = np.array(line_start_fc)
-    line_end_fc = np.array(line_end_fc)
-    line_flux_values = np.array(line_flux_values)
-    line_start_pos = np.array(line_start_pos)
-    line_end_pos = np.array(line_end_pos)
-
-    vertex_line_ids = np.array(vertex_line_ids)
-    vertex_ids = np.array(vertex_ids)
-    vertex_positions = np.array(vertex_positions)
-    vertex_x_coords = np.array(vertex_x_coords)
-    vertex_y_coords = np.array(vertex_y_coords)
-    vertex_z_coords = np.array(vertex_z_coords)
-
-    # Create fluxon objects by parsing line and vertex data
-    for lid in line_ids:
-        line_indices = np.where(line_ids == lid)[0]
-        vertex_indices = np.where(vertex_line_ids == lid)[0]
-        flux_world.add_fluxon(
-            lid,
-            line_start_fc[line_indices][0],
-            line_end_fc[line_indices][0],
-            line_flux_values[line_indices][0],
-            line_start_pos[line_indices][0].tolist(),
-            line_end_pos[line_indices][0].tolist(),
-            vertex_x_coords[vertex_indices].tolist(),
-            vertex_y_coords[vertex_indices].tolist(),
-            vertex_z_coords[vertex_indices].tolist(),
-        )
+    for ln in parsed.lines:
+        flux_world.add_fluxon(ln.id, ln.fc0, ln.fc1, ln.flux, ln.start, ln.end, ln.x, ln.y, ln.z)
     print("Fluxons constructed.")
     print("Flux world loaded:", os.path.basename(filename))
     print(flux_world)

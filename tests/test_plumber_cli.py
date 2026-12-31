@@ -213,3 +213,37 @@ def test_status_reports_not_running_and_not_installed(plumber_home, capsys):
 @pytest.mark.skipif(sys.platform == "darwin", reason="exercises the non-macOS refusal")
 def test_install_refuses_off_macos(plumber_home):
     assert cli.main(["--install", "--home", str(plumber_home)]) == 2
+
+
+def test_launcher_applescript_handles_click_and_url_scheme(tmp_path):
+    from fluxpype.plumber import macapp
+
+    script = macapp.build_applescript("/venv/bin/python", tmp_path)
+    assert "on run" in script and "--launch" in script
+    assert "on open location theURL" in script
+    assert 'theURL is "plumber://start"' in script
+    assert "--no-browser" in script
+
+
+def test_installed_python_falls_back_to_app_record(tmp_path):
+    from fluxpype.plumber import macapp
+
+    (tmp_path / "app.json").write_text(json.dumps({"python": sys.executable}))
+    assert macapp.installed_python(tmp_path) == sys.executable
+
+
+def test_offline_service_worker_has_start_affordance_and_stays_in_sync():
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[1] / "fluxpype" / "plumber" / "web"
+    pub = (root / "public" / "sw.js").read_text(encoding="utf-8")
+    dist = (root / "dist" / "sw.js").read_text(encoding="utf-8")
+    assert pub == dist
+    assert "plumber://start" in pub
+    assert "Start Plumber" in pub
+
+
+@pytest.mark.skipif(sys.platform == "darwin", reason="exercises the non-macOS refusal")
+def test_install_app_refuses_off_macos(plumber_home):
+    assert cli.main(["--install-app", "--home", str(plumber_home)]) == 2
+    assert cli.main(["--uninstall-app", "--home", str(plumber_home)]) == 2

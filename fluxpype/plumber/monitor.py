@@ -19,52 +19,26 @@ import json
 import os
 import re
 import statistics
+import threading
 import time
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional
 
-STAGES = [
-    ("magnetogram", "Magnetogram"),
-    ("footpoints", "Footpoints"),
-    ("pfss", "PFSS trace"),
-    ("world", "World"),
-    ("relax", "Relaxation"),
-    ("world_plots", "World plots"),
-    ("fieldmap", "Field map"),
-    ("wind", "Wind"),
-    ("wind_plots", "Wind plots"),
-    ("fluxlight", "FLUXlight"),
-]
-STAGE_IDS = [s for s, _ in STAGES]
-LABELS = dict(STAGES)
+from .. import names
+from .. import stages as stage_manifest
+
+# the stage list, labels and log markers come from the manifest (A2-09)
+STAGES = [(st.id, st.label) for st in stage_manifest.STAGES]
+STAGE_IDS = stage_manifest.STAGE_IDS
+LABELS = stage_manifest.LABELS
 
 _ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 _NUM = r"([-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?|nan|inf|-inf)"
 
 # stage start markers in the log, in pipeline order (a later marker also ends earlier stages)
-LOG_STARTS = [
-    ("magnetogram", re.compile(r"THE CR IS \d+|LIBS ARE LOADED")),
-    ("footpoints", re.compile(r"\(pdl\) Tracing Magnetogram to get \d+ Footpoints")),
-    ("pfss", re.compile(r"\(py\) Running PFSS Code to Trace Footpoints")),
-    ("world", re.compile(r"\(pdl\) Converting PFSS Fieldlines into FLUX Fluxons")),
-    ("relax", re.compile(r"\(pdl\) Relax the Initial World State")),
-    ("world_plots", re.compile(r"Relaxation Complete in \d+ Steps|Worlds Successfully loaded")),
-    ("fieldmap", re.compile(r"\(py\) Plotting Magnetic Field Maps")),
-    ("wind", re.compile(r"\(pdl\) Calculating Coronal Plasma Parameters")),
-    ("wind_plots", re.compile(r"\(py\) Plotting Solar Wind Maps")),
-]
-LOG_REUSED = [
-    ("footpoints", re.compile(r"Found a \d+ footpoint file on Disk")),
-    ("pfss", re.compile(r"Fluxon Loc data files already exist")),
-    ("world", re.compile(r"Skipped conversion! World already exists")),
-    ("relax", re.compile(r"Skipped relaxation!")),
-    ("fieldmap", re.compile(r"Skipped! Files already exist")),
-]
-LOG_FAILURES = [
-    ("magnetogram", re.compile(r"get_magnetograms\.py failed.*")),
-    ("pfss", re.compile(r"get_pfss\.py failed.*")),
-    ("fieldmap", re.compile(r"plot_fieldmap\.py failed.*")),
-    ("relax", re.compile(r"TOO MANY FLUXONS.*")),
+LOG_STARTS = stage_manifest.log_markers("log_start")
+LOG_REUSED = stage_manifest.log_markers("log_reused")
+LOG_FAILURES = stage_manifest.log_markers("log_failure") + [
     (None, re.compile(r"Error executing command.*")),
     (None, re.compile(r"PDL script failed with exit code \d+")),
 ]
@@ -84,7 +58,6 @@ RE_STEP_STATS = re.compile(
 RE_CYCLE = re.compile(r"Cycle (\d+), Cumulative relaxation time: " + _NUM + r" seconds, (\d+) steps")
 RE_FIXES = re.compile(r"Cycle (\d+) :: Curvature changed (\d+) vertices, proximity changed (\d+) vertices")
 RE_TARGET = re.compile(r"Relaxing PFSS model for (\d+) steps to " + _NUM + r" stiffness")
-_NFLUX_IN_NAME = re.compile(r"_f(\d+)(?:_|\.|$)")
 RE_DONE = re.compile(r"Program Complete for CR(\d+) in ([\d.]+) Seconds")
 
 
@@ -101,22 +74,15 @@ class ProbeContext:
     reduce: str = "4"
     adapt_select: str = "2"
 
+    def fields(self) -> Dict[str, str]:
+        return stage_manifest.fields_for(
+            self.data_dir, self.batch, self.cr, self.nflux, self.inst, self.reduce, self.adapt_select
+        )
+
     def patterns(self) -> Dict[str, List[str]]:
-        d, b, cr, n, inst = self.data_dir, self.batch, self.cr, self.nflux, self.inst
-        batch = os.path.join(d, "batches", b)
-        mag = f"CR{cr}_r{self.reduce}_hmi.fits" if inst == "hmi" else f"CR{cr}_rf{self.adapt_select}_adapt.fits"
-        return {
-            "magnetogram": [os.path.join(d, "magnetograms", mag)],
-            "footpoints": [
-                os.path.join(batch, "data", f"cr{cr}", "floc", f"floc_cr{cr}_*_f{n}_{inst}.dat"),
-                os.path.join(batch, f"cr{cr}", "floc", f"floc_cr{cr}_*_f{n}_{inst}.dat"),
-            ],
-            "pfss": [os.path.join(d, "pfss", f"pfss_cr{cr}_*{inst}*.pkl")],
-            "world": [os.path.join(batch, "data", f"cr{cr}", "world", f"cr{cr}_f{n}_{inst}.flux")],
-            "relax": [os.path.join(batch, "data", f"cr{cr}", "world", f"cr{cr}_f{n}_{inst}_relaxed_s*.flux")],
-            "wind": [os.path.join(batch, "data", f"cr{cr}", "wind", "*")],
-            "fluxlight": [os.path.join(batch, "**", f"cr{cr}_fluxlight_*.png")],
-        }
+        """Glob patterns per stage id that has probes (from the stage manifest)."""
+        f = self.fields()
+        return {s.id: stage_manifest.probes(s.id, f) for s in stage_manifest.STAGES if s.probes}
 
     def image_globs(self) -> List[str]:
         return [os.path.join(self.data_dir, "batches", self.batch, "data", f"cr{self.cr}", "**", "*.png")]
@@ -178,6 +144,11 @@ class TaskMonitor:
         self, run_dir: str, probe: Optional[ProbeContext] = None, stale_after: float = 120.0, min_stale: float = 10.0
     ):
         self.run_dir = run_dir
+        # refresh() advances the tail offsets; two threads in it at once duplicate or drop lines (A3-01)
+        # _lock guards the ingested lists (also taken by series readers); _refresh_lock serializes whole refreshes,
+        # so a slow probe or artifact scan never holds up a chart read
+        self._lock = threading.RLock()
+        self._refresh_lock = threading.Lock()
         self.probe = probe
         self.stale_after = stale_after
         self.min_stale = min_stale
@@ -355,9 +326,8 @@ class TaskMonitor:
                     continue
                 if started is not None and mt < started - 5:
                     continue  # left over from an earlier run
-                m = _NFLUX_IN_NAME.search(os.path.basename(path))
-                if m and m.group(1) != str(self.probe.nflux):
-                    continue  # another task's plot (same rotation, different fluxon count)
+                if not names.is_this_task(os.path.basename(path), self.probe.nflux, self.probe.inst):
+                    continue  # another task's plot (same rotation, different fluxon count or instrument)
                 found.append({"path": path, "kind": "image", "t": mt, "source": "file"})
         self._artifact_cache, self._art_at = found, now
         return found
@@ -402,8 +372,9 @@ class TaskMonitor:
 
     def relax_series(self, after: int = 0) -> Dict[str, Any]:
         """Chart data: points after index `after`, all cycles, and the total point count."""
-        pts = self.relax_points()
-        return {"n": len(pts), "points": pts[after:], "cycles": self.relax_cycles()}
+        with self._lock:
+            pts = self.relax_points()
+            return {"n": len(pts), "points": pts[after:], "cycles": self.relax_cycles()}
 
     # ------------------------------------------------------------------ state
     def _stale_threshold(self) -> float:
@@ -414,7 +385,12 @@ class TaskMonitor:
                 return min(self.stale_after, max(3 * statistics.median(gaps), self.min_stale))
         return self.stale_after
 
-    def refresh(
+    def refresh(self, *args, **kwargs) -> Dict[str, Any]:
+        """Read whatever is new and return the task's state (see `_refresh`); one thread at a time."""
+        with self._refresh_lock:
+            return self._refresh(*args, **kwargs)
+
+    def _refresh(
         self,
         now: Optional[float] = None,
         alive: Optional[bool] = None,
@@ -429,9 +405,12 @@ class TaskMonitor:
         once the task is finished: ok | failed | timeout | cancelled | crashed.
         """
         now = time.time() if now is None else now
-        self._ingest_events(now)
-        self._ingest_log(now)
+        with self._lock:
+            self._ingest_events(now)
+            self._ingest_log(now)
         finished = outcome is not None
+        if finished:  # the final state must not reuse a probe taken while the task was still running
+            self._probe_at = self._art_at = 0.0
         has_events = self.ev_lines > 0
         # staleness: events went quiet while the log kept moving
         degraded = False
@@ -471,7 +450,13 @@ class TaskMonitor:
         warnings = [f"{e.get('level', 'warn')}: {e.get('message')}" for e in self.ev_logs][-10:]
         warnings += [f.get("message") for f in self.lg_failures][-5:]
         artifacts = [
-            {"path": a.get("path"), "kind": a.get("kind", "image"), "t": a.get("t"), "source": "event"}
+            {
+                "path": a.get("path"),
+                "kind": a.get("kind", "image"),
+                "t": a.get("t"),
+                "source": "event",
+                **({"pair": a["pair"]} if a.get("pair") else {}),  # the AIA file that goes with a model image (A4-03)
+            }
             for a in self.ev_artifacts
         ]
         seen = {a["path"] for a in artifacts}
@@ -605,7 +590,8 @@ class TaskMonitor:
                 row["detail"] = row["detail"] or f["message"]
                 if row["source"] == "none":
                     row["source"] = "log"
-        return out
+        # euv is optional: a task whose run never reported it does not get a permanently grey stage
+        return [r for r in out if r["id"] != "euv" or "euv" in self.ev_stage]
 
     def _fill_from_log(self, row, stage, last_log, log_order):
         if stage in self.lg_marks:

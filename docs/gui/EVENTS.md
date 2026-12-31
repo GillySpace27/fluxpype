@@ -54,16 +54,17 @@ Every line has:
 | `relax.step` | `step`, `stiffness` (percent), `fmax`, `f_av`, `fs_av`, `n_av`, `vertices` |
 | `relax.cycle` | `cycle`, `threshold` (the stiffness target the next check compares against), `stiffness`, `cum_time_s`, `steps`, `nc_curve`, `nc_proxi`, `broken` |
 | `metric` | `name`, `value`, `unit` |
-| `artifact` | `path`, `kind` (`image`) |
+| `artifact` | `path`, `kind` (`image` or `fits`), optional `pair` (for a model FITS, the AIA FITS it is compared with) |
 | `log` | `level` (`warn`, `error`), `message` |
 
 ## Stage ids
 
 In pipeline order: `magnetogram`, `footpoints`, `pfss`, `world`, `relax`,
-`world_plots`, `fieldmap`, `wind`, `wind_plots`, `fluxlight`.
+`world_plots`, `fieldmap`, `wind`, `wind_plots`, `fluxlight`, `euv`.
 
 * The first seven are all reported `skipped` (detail `wind_only`) when `wind_only` is set.
 * `fluxlight` is reported `skipped` (detail `light=0`) unless `light` is set.
+* `euv` (the FLUXlight against AIA comparison) is emitted only by a run that writes the pair; elsewhere it stays pending.
 * When relaxation finds an existing relaxed world, `relax` ends `ok` with detail
   `reused relaxed world`. Other stages that find cached output are not
   distinguished from fresh work in v1; the plumber's file probes show what exists.
@@ -99,3 +100,29 @@ satisfied or the stage is flagged `verified: false`. A dead process with no
 
 The log regexes are written from the print statements in the code, not from a
 captured real log; see the test docstrings.
+
+## Per-stage timing
+
+`python -m fluxpype.stage_timing <events.jsonl> [--json] [--task ID]` prints wall time and share
+per stage from the `stage.start`, `stage.end` and `run.end` events above. It reads only existing
+events; a run needs `FLUXPYPE_EVENTS` set, nothing else.
+
+Reference table (audit A5-01, **quoted**, not measured by this change). Measured 2026-11-26 on a
+4-core, 15 GB cloud container: CR 2225, 100 fluxons, 1 ADAPT member, parker wind, `relax_concurrency` 4,
+`concurrency` 4, FLUXlight nxy 61 nz 101, stock -O0 libflux, magnetogram already downloaded, one run.
+A second run repeated within about 5%.
+
+| Stage | Wall (s) | Share |
+|---|---|---|
+| magnetogram | 3.10 | 1% |
+| pfss | 4.59 | 2% |
+| relax | 83.77 | 35% |
+| wind | 108.94 | 46% |
+| wind_plots | 9.47 | 4% |
+| fluxlight | 19.73 | 8% |
+| run total | 236.3 | 100% |
+
+Not measured: any SBIR-path (no wind) total. Applying the audit's own factors gives about 34 s
+(computed), but those factors came from other paths, so treat a sub-minute figure as unmeasured.
+No FLUX build was available when `stage_timing` was added; rerun the profile on the Mac and replace
+this table with `stage_timing` output for the same settings.

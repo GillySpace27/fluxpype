@@ -77,320 +77,38 @@ import sys
 import ast
 from pathlib import PosixPath, Path
 
-import pandas as pd
+# Heavy science imports (pandas, matplotlib.pyplot, sunpy, sunpy.net, drms) are done inside the
+# functions that use them, so importing this module is fast (audit A5-02).
 import re
 
 # from fluxpype.pipe_helper import convert_value
 import numpy as np
-import matplotlib.pyplot as plt
 
 from astropy.io import fits
 
 # from astropy.nddata import block_reduce
 
-import sunpy
-import sunpy.coordinates
-import sunpy.io
-from sunpy.net import Fido, attrs as a
 import configparser
 
 from fluxpype.console import emit
 
-# CONFIGURATION MANAGEMENT #######################################################
-
-import ast
-
-import configparser
-import os
-
-
-def configurations(config_name=None, config_filename="config.ini", args=None, debug=False):
-    """
-    Reads and sanitizes configuration settings from a specified config file.
-
-    Args:
-        config_name (str, optional): The specific configuration section to read.
-                                     Defaults to the 'DEFAULT' section.
-        config_filename (str, optional): The filename of the configuration file.
-                                         Defaults to 'config.ini'.
-        args (Namespace, optional): Command-line arguments to override config values.
-        debug (bool, optional): Whether to print debug information. Defaults to False.
-
-    Returns:
-        dict: Configuration settings as key-value pairs.
-    """
-    # Load configuration file
-    config_path = find_config_file(config_filename)
-    config_obj = configparser.ConfigParser(interpolation=configparser.ExtendedInterpolation())
-
-    with open(config_path, "r") as f:
-        clean_content = clean_config_content(f.readlines())
-    config_obj.read_string(clean_content)
-
-    # Determine the configuration section to use
-    # FLUXPYPE_CONFIG (set by flux-config-run --config) wins over the file's config_name
-    config_name = (
-        config_name or os.environ.get("FLUXPYPE_CONFIG") or config_obj["DEFAULT"].get("config_name", "DEFAULT")
-    )
-    if config_name not in config_obj:
-        available_sections = ", ".join(config_obj.sections())
-        raise ValueError(
-            f"Configuration section '{config_name}' not found in {config_filename}. "
-            f"Available sections: {available_sections}"
-        )
-
-    # base_dir = auto (or empty): the folder that holds this fluxpype checkout,
-    # so a fresh clone works wherever it lives. Set before any ${base_dir} is interpolated.
-    if config_obj["DEFAULT"].get("base_dir", "").strip() in ("", "auto"):
-        config_obj["DEFAULT"]["base_dir"] = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-
-    # Create the configuration dictionary
-    the_config = dict(config_obj[config_name])
-    the_config["config_name"] = config_name  # the active profile, not the file default
-
-    # Override with command-line arguments
-    assimilate_args(the_config, args)
-
-    # Resolve and compute configuration settings
-    base_dir = resolve_base_dir(config_filename)
-    the_config.update({"base_dir": base_dir})
-    the_config = resolve_placeholders(the_config, {"base_dir": base_dir})
-
-    # Process directories and derived values
-    the_config.update(calculate_directories(the_config))
-    if "batch_dir" not in the_config:
-        raise KeyError("batch_dir is missing after calculate_directories.")
-    update_magdir_paths(the_config)
-    compute_configs(the_config)
-
-    # Final type conversion
-    the_config = {key: convert_value(value) for key, value in the_config.items()}
-
-    # Debugging output
-    if debug:
-        print_debug_info(the_config)
-
-    return the_config
-
-
-def find_config_file(config_filename):
-    """Find the configuration file: as given (absolute or relative to cwd), else the one
-    shipped beside this module. The Perl side (find_config_file in pipe_helper.pm) also
-    reads the shipped one, so both halves of a run see the same file from any cwd.
-
-    FLUXPYPE_CONFIG_FILE, when set, wins over everything (the plumber uses it to freeze a
-    per-job snapshot); if it is set but missing that is an error, not a silent fallback."""
-    override = os.environ.get("FLUXPYPE_CONFIG_FILE")
-    if override:
-        override = os.path.expanduser(override)
-        if not os.path.exists(override):
-            raise FileNotFoundError(f"FLUXPYPE_CONFIG_FILE points to a missing file: {override}")
-        return override
-    config_path = os.path.expanduser(config_filename)
-    if os.path.exists(config_path):
-        return config_path
-
-    # ponytail: was os.walk(os.getcwd()), which from ~ crawls the whole home dir
-    # and can pick up an unrelated config.ini
-    shipped = os.path.join(os.path.dirname(os.path.abspath(__file__)), os.path.basename(config_filename))
-    if os.path.exists(shipped):
-        return shipped
-
-    raise FileNotFoundError(f"Configuration file '{config_filename}' not found.")
-
-
-def clean_config_content(lines):
-    """Remove comments and trailing whitespace from configuration file content."""
-    return "\n".join(line.split("#", 1)[0].strip() for line in lines if line.strip())
-
-
-def resolve_base_dir(config_path=None):
-    """Determine the base directory dynamically."""
-    return os.path.abspath(os.path.dirname(config_path)) if config_path else os.getcwd()
-
-
-def assimilate_args(config, args=None):
-    """Override configuration values with command-line arguments, if provided."""
-    if args:
-        for arg, value in vars(args).items():
-            if value is not None:
-                config[arg] = value
-
-
-def resolve_placeholders(config, placeholders):
-    """Resolve placeholders like ${base_dir} in the configuration dictionary."""
-    for key, value in config.items():
-        if isinstance(value, str):
-            for placeholder, replacement in placeholders.items():
-                value = value.replace(f"${{{placeholder}}}", replacement)
-        config[key] = value
-    return config
-
-
-def calculate_directories(config):
-    """Calculate and update directory paths in the configuration."""
-    basedir = os.path.expanduser(config.get("base_dir", "").strip())
-    batch_name = config.get("batch_name", "").strip()
-    dat_dir = config.get("data_dir", os.path.join(basedir, "fluxpype", "data"))
-
-    batch_dir = os.path.join(dat_dir, "batches", batch_name)
-    CR = config.get("cr", "")
-
-    return {
-        "batch_dir": os.path.expanduser(batch_dir),
-        "flocdir": os.path.join(batch_dir, f"cr{CR}/floc"),
-        "pipe_dir": os.path.join(basedir, "fluxpype", "fluxpype"),
-        "pdl_dir": os.path.join(basedir, "pdl", "PDL"),
-        "datdir": os.path.expanduser(dat_dir),
-        "data_dir": os.path.expanduser(dat_dir),
-        "mag_dir": os.path.join(dat_dir, "magnetograms"),
-        "logfile": os.path.join(batch_dir, "pipe_log.txt"),
-    }
-
-
-def update_magdir_paths(config):
-    """Update paths related to magnetograms and fluxons."""
-    CR = config.get("cr", config.get("rotations", [2100])[0])
-    n_fluxons_wanted = config.get("fluxon_count")
-    if not CR or not n_fluxons_wanted:
-        raise ValueError("Instance values 'cr' or 'fluxon_count' not found in configuration.")
-
-    adapt_select = config.get("adapt_select", 0)
-    reduction = config.get("mag_reduce", 1)
-
-    if config.get("adapt", False):
-        magfile = f"CR{CR}_rf{adapt_select}_adapt.fits"
-        flocfile = f"floc_cr{CR}_rf{adapt_select}_f{n_fluxons_wanted}_adapt.dat"
-    else:
-        magfile = f"CR{CR}_r{reduction}_hmi.fits"
-        flocfile = f"floc_cr{CR}_r{reduction}_f{n_fluxons_wanted}_hmi.dat"
-
-    config.update(
-        {
-            "magfile": magfile,
-            "flocfile": flocfile,
-            "magpath": os.path.join(config["mag_dir"], magfile),
-            "flocpath": os.path.join(config["flocdir"], flocfile),
-        }
-    )
-    return config
-
-
-def compute_configs(config):
-    """Process and compute additional configuration settings."""
-    config["abs_rc_path"] = os.path.expanduser(config.get("rc_path", ""))
-    config["abs_fl_mhdlib"] = os.path.expanduser(config.get("fl_mhdlib", ""))
-
-    # Parse lists or ranges
-    config["rotations"] = parse_list_or_range(config.get("rotations", "[]"))
-    config["flow_method"] = parse_list(config.get("flow_method", "[]"))
-    config["fluxon_count"] = parse_list(config.get("fluxon_count", "[]"))
-    config["adapts"] = parse_list(config.get("adapts", "[]"))
-
-    # Compute derived values
-    # config["cr"] = config["rotations"][0]
-    # config["nwant"] = config["fluxon_count"][0]
-    config["n_jobs"] = str(
-        len(config["rotations"]) * len(config["fluxon_count"]) * len(config["adapts"]) * len(config["flow_method"])
-    )
-
-
-def parse_list_or_range(value):
-    """Parse a list or range-like string into a Python list."""
-    if value.startswith("[") and value.endswith("]"):  # Parse list
-        value = value.strip("[]")
-        return [item.strip() for item in value.split(",")]
-    elif value.startswith("(") and value.endswith(")"):  # Parse range
-        start, stop, step = map(int, value.strip("()").split(","))
-        return [str(x) for x in range(start, stop, step)]
-    return [value.strip()]  # Single value as list
-
-
-def parse_list(value):
-    """Parse a string into a list."""
-    the_list = value.strip("[]").split(",") if value else []
-    return [x.strip(" ").casefold() for x in the_list]
-
-
-def convert_value(value):
-    """Convert configuration values to appropriate types."""
-    # If the value is already a type other than string, return it as-is
-    if not isinstance(value, str):
-        return value
-
-    # Literals only (numbers, strings, lists, tuples, dicts, True/False/None); anything else stays a string.
-    # Was eval(), which ran arbitrary expressions from config values and pipeline output.
-    try:
-        return ast.literal_eval(value)
-    except (SyntaxError, ValueError):
-        return value
-
-
-def get_flux_perl_lib(config):
-    """Return the directory that contains Flux.pm for PERL5LIB, or None if not found.
-
-    Looks for fluxon-perl under base_dir, or under fl_prefix, and finds the
-    architecture-specific lib dir (e.g. darwin-2level) that contains Flux.pm.
-    Ignores config paths that are files (e.g. perl binary) or another user's home
-    (avoids FLUX/relaxation failures from wrong-user paths).
-    """
-    my_home = os.path.expanduser("~")
-    # Explicit config path (e.g. flux_perl_lib = ${base_dir}/../fluxon-perl/lib/perl5/darwin-2level)
-    for key in ("flux_perl_lib", "fl_perl_lib"):
-        path = config.get(key)
-        if path:
-            path = os.path.normpath(os.path.expanduser(str(path).strip()))
-            # Skip if this is a file (e.g. mistaken perl binary path) or another user's path
-            if os.path.isfile(path):
-                continue
-            if (path.startswith("/Users/") or path.startswith("/home/")) and not path.startswith(my_home):
-                # Path is under another user's home (e.g. /Users/cgilbert/... when we're gilly)
-                continue
-            if os.path.isfile(os.path.join(path, "Flux.pm")):
-                return path
-            if os.path.isdir(path):
-                for name in os.listdir(path):
-                    sub = os.path.join(path, name)
-                    if os.path.isfile(os.path.join(sub, "Flux.pm")):
-                        return sub
-    # Under base_dir or its parents: fluxon-perl/lib/perl5/<arch> (e.g. fluxons/fluxon-perl when cwd is fluxpype)
-    basedir = os.path.expanduser(config.get("base_dir", "").strip())
-    if basedir:
-        base_candidates = [basedir, os.path.dirname(basedir), os.path.dirname(os.path.dirname(basedir))]
-        for root in base_candidates:
-            if not root or root == os.path.dirname(root):
-                continue
-            prefix = os.path.join(root, "fluxon-perl", "lib", "perl5")
-            if os.path.isdir(prefix):
-                if os.path.isfile(os.path.join(prefix, "Flux.pm")):
-                    return prefix
-                for name in os.listdir(prefix):
-                    sub = os.path.join(prefix, name)
-                    if os.path.isfile(os.path.join(sub, "Flux.pm")):
-                        return sub
-    # Under fl_prefix
-    fl_prefix = os.path.expanduser(config.get("fl_prefix", "").strip())
-    if fl_prefix:
-        for prefix in (
-            os.path.join(fl_prefix, "lib", "perl5"),
-            os.path.join(fl_prefix, "lib", "perl5", "darwin-2level"),
-        ):
-            if os.path.isdir(prefix) and os.path.isfile(os.path.join(prefix, "Flux.pm")):
-                return prefix
-            if os.path.isdir(prefix):
-                for name in os.listdir(prefix):
-                    sub = os.path.join(prefix, name)
-                    if os.path.isfile(os.path.join(sub, "Flux.pm")):
-                        return sub
-    return None
-
-
-def print_debug_info(config):
-    """Print debug information for the configuration."""
-    emit("\nDebug Configuration Values:", style="dim")
-    for key, value in sorted(config.items()):
-        emit(f"  {key}: {value}", style="dim")
-
+# CONFIGURATION MANAGEMENT lives in fluxpype/config.py (light imports); re-exported here (audit A5-02).
+from fluxpype.config import (  # noqa: F401
+    configurations,
+    find_config_file,
+    clean_config_content,
+    resolve_base_dir,
+    assimilate_args,
+    resolve_placeholders,
+    calculate_directories,
+    update_magdir_paths,
+    compute_configs,
+    parse_list_or_range,
+    parse_list,
+    convert_value,
+    get_flux_perl_lib,
+    print_debug_info,
+)
 
 # PATH MANAGEMENT ################################################################
 
@@ -499,93 +217,7 @@ def set_paths(do_plot=False):
         # print("--------------------------\n")
 
 
-def add_paths(flux_pipe_dir):
-    """Adds various paths to the system path.
-
-    Parameters
-    ----------
-    flux_pipe_dir : str
-        FLUXpype directory path
-
-    Returns
-    -------
-    str
-        PDL script directory path
-    """
-
-    # Path to the PDL script
-    pdl_script_path = flux_pipe_dir + "magnetogram2wind.pdl"
-    os.chdir(flux_pipe_dir)
-    # Get the plotscript directory path
-    plot_dir = os.path.abspath(os.path.join(flux_pipe_dir, "plotting"))
-    sys.path.append(plot_dir)
-    return pdl_script_path
-
-
-def find_file_with_string(directory, search_string):
-    """Searches a directory for a file containing a given string.
-
-    Parameters
-    ----------
-    directory : str
-        Search directory path
-    search_string : str
-        Search string
-
-    Returns
-    -------
-    str
-        Search result file path
-
-    """
-    for file_name in os.listdir(directory):
-        if search_string in file_name:
-            return os.path.join(directory, file_name)
-    return None
-
-
-def shorten_path(string, do=False):
-    """Removes the DATAPATH environment variable from a string.
-    This makes it much more readable when printing paths.
-
-    Parameters
-    ----------
-    string : str
-        String to shorten
-
-    Returns
-    -------
-    str
-        Shortened string
-    """
-    datapath = os.getenv("DATAPATH")
-    if datapath and do:
-        return string.replace(datapath, "$DATAPATH")
-    else:
-        return string
-
-
 # MAGNETOGRAM MANAGEMENT
-
-
-def make_mag_dir(datdir):
-    """Creates a directory for magnetogram data.
-
-    Parameters
-    ----------
-    datdir : str
-        Data directory path
-
-    Returns
-    -------
-    str
-        Magnetogram directory path
-    """
-
-    mag_dir = os.path.join(datdir, "magnetograms")
-    if not os.path.exists(mag_dir):
-        os.makedirs(mag_dir)
-    return mag_dir
 
 
 # def get_magnetogram_file(cr=None, date=None, datdir=None, email=None,
@@ -668,147 +300,6 @@ def make_mag_dir(datdir):
 #     return big_path, small_path
 
 
-def reduce_mag_file(mag_file, reduction=3, force=False):
-    """Reduces the size of a magnetogram FITS file by a given factor.
-
-    Parameters
-    ----------
-    mag_file : str
-        Path to input magnetogram file
-    reduction : int, optional
-        Reduction factor. Defaults to 3.
-    force : bool, optional
-        Overwrite toggle. Defaults to False.
-
-    Returns
-    -------
-    small_file: str
-        Path to the reduced resolution magnetogram file.
-    """
-
-    small_file = PosixPath(str(mag_file).replace("_r1_", f"_r{reduction}_"))
-    emit(f"\tReducing image size by a factor of {reduction}...", end="")
-
-    if not os.path.exists(small_file) or force:
-        small_file = reduce_fits_image(mag_file, small_file, target_resolution=None, reduction_amount=reduction)
-    else:
-        emit(f"Skipped! Reduced file already exists: {shorten_path(str(small_file))}")
-
-    return small_file
-
-
-def reduce_fits_image(fits_path, small_file, target_resolution=None, reduction_amount=None, func=np.nansum):
-    """
-    Open a FITS file, reduce the size of the image using astropy's block_reduce
-    function, and save a new copy of the FITS file with the smaller image in the
-    same directory as the original.
-
-    Parameters
-    ----------
-    fits_path : str
-        Path to the FITS file.
-    target_resolution : int, optional
-        Target resolution in pixels, if specified reduction_amount is ignored.
-    reduction_amount : int, optional
-        Amount to reduce the size of the image, if target_resolution is not specified.
-    func : numpy function, optional
-        Function to use for the reduction, defaults to np.nanmean.
-    """
-
-    emit(f"\tReducing {shorten_path(fits_path)}...")
-    # Open the FITS file and read the data
-    with fits.open(fits_path, ignore_missing_simple=True) as hdul:
-        hdul.verify("silentfix")
-        data = hdul[0].data
-        if data is None:
-            data = hdul[1].data
-
-        current_resolution = max(data.shape)
-
-        # Calculate the reduction amount if target resolution is specified
-        if target_resolution is not None:
-            reduction_amount = int(np.ceil(current_resolution / target_resolution))
-
-        # Raise an error if neither target_resolution nor reduction_amount is specified
-        elif reduction_amount is None:
-            raise ValueError("Either target_resolution or reduction_amount must be specified.")
-
-        before_sum = np.sum(data)
-        small_image = block_reduce(data, reduction_amount, func)
-        after_sum = np.sum(small_image)
-        if not np.isclose(before_sum, after_sum):
-            emit(f"\tREDUCTION WARNING: Sum before: {before_sum}, Sum after: {after_sum}", style="yellow")
-        try:
-            date_check = hdul[0].header["DATE"]
-            useheader = hdul[0].header
-        except KeyError:
-            useheader = hdul[1].header
-
-        del useheader["BLANK"]
-        useheader["DATAMIN"] = np.min(small_image)
-        useheader["DATAMAX"] = np.max(small_image)
-        useheader["BZERO"] = 0
-        useheader["BSCALE"] = 1
-
-        useheader["CDELT1"] = 360 / small_image.shape[1]  ## DEGREES
-        useheader["CDELT2"] = np.deg2rad(360 / (small_image.shape[0] * np.pi))  # RADIANS
-
-        emit(f"\t\tFinal shape: {small_image.shape}")
-        emit(f"\t\tSaving {shorten_path(str(small_file))}")
-        fits.writeto(small_file, small_image, useheader, overwrite=True)
-        emit("Reduction complete.")
-
-    return small_file
-
-
-def plot_raw_magnetogram(fits_path, data, small_image):
-    """Plot the magnetogram
-
-    Parameters
-    ----------
-    fits_path : str
-        Magnetogram FITS file path
-    data : np.ndarray
-        Magnetogram data array
-    small_image : np.ndarray
-        Small magnetogram data array
-    """
-
-    # Save the high resolution image as a grayscale PNG
-    plt.axis("off")
-    high_res_output_path = fits_path.replace(".fits", ".png")
-    fig = plt.gcf()
-    shp = data.shape
-    dmean = np.nanmean(data)
-    dsig = np.nanstd(data)
-    thresh = 3
-    vmin = dmean - thresh * dsig
-    vmax = dmean + thresh * dsig
-    plt.imshow(data, cmap="gray", vmin=vmin, vmax=vmax)
-
-    ratio = shp[1] / shp[0]
-    sz0 = 6  # inches
-    sz1 = sz0 * ratio  # inches
-    DPI = shp[1] / sz1  # pixels/inch
-    fig.set_size_inches((sz1, sz0))
-    plt.savefig(high_res_output_path, bbox_inches="tight", dpi=4 * DPI)
-    plt.close()
-
-    # Save the low resolution image as a grayscale PNG
-    plt.imshow(small_image, cmap="gray", vmin=vmin, vmax=vmax)
-    plt.axis("off")
-    low_res_output_path = fits_path.replace(".fits", "_small.png")
-    fig = plt.gcf()
-    shp = small_image.shape
-    ratio = shp[1] / shp[0]
-    sz0 = 6  # inches
-    sz1 = sz0 * ratio  # inches
-    DPI = shp[1] / sz1  # pixels/inch
-    fig.set_size_inches((sz1, sz0))
-    plt.savefig(low_res_output_path, bbox_inches="tight", dpi=4 * DPI)
-    plt.close()
-
-
 def write_magnetogram_params(datdir, cr, file_path, reduction):
     """Writes the magnetic_target.params file for a given CR and reduction amount.
 
@@ -870,45 +361,6 @@ def load_magnetogram_params(datdir):
     return (hdr, cr, fname, adapt, doplot, reduce)
 
 
-def read_fits_data(fname):
-    """Reads FITS data and fixes/ignores any non-standard FITS keywords.
-
-    Parameters
-    ----------
-    fname : str
-        FITS file path
-
-    Returns
-    -------
-    HDUList
-        HDU list read from FITS file
-    """
-    hdulist = fits.open(fname, ignore_missing_simple=True)
-    hdulist.verify("silentfix+warn")
-    return hdulist
-
-
-def get_fixed_coords(phi0, theta0):
-    """Corrects input coordinates
-
-    Parameters
-    ----------
-    phi0 : np.ndarray
-        Array of phi coordinates
-    theta0 : np.ndarray
-        Array of theta coordinates
-
-    Returns
-    -------
-    phi0: np.ndarray
-        Corrected array of phi coordinates
-    theta0: np.ndarray
-        Corrected array of theta coordinates
-    """
-    ph0, th0 = phi0 + np.pi, np.sin(-(theta0 - (np.pi / 2)))
-    return ph0, th0
-
-
 ## Helper functions to parse the output file
 
 
@@ -949,6 +401,7 @@ def load_data(the_path):
     dataframe
         the data from the file given by the_path
     """
+    import pandas as pd
 
     data = []
     with open(the_path, "r", encoding="utf-8") as file:
@@ -971,6 +424,8 @@ def get_ax(ax=None):
     figure, axis
         a pyplot figure and axis pair
     """
+    import matplotlib.pyplot as plt
+
     if ax is not None:
         fig, ax0 = ax.get_figure(), ax
     else:
@@ -1045,18 +500,11 @@ def list_directories(path):
     return dirs
 
 
-import sunpy
-import sunpy.io
-import sunpy.coordinates
-
 # import sunpy.net
-from sunpy.net import Fido, attrs as a
 
 # Fido = sunpy.net.Fido
-import drms
 import os
 import glob
-import sunpy.coordinates.frames as frames
 import astropy.units as u
 
 default_email = ""  # JSOC needs the user's own registered address: JSOC_EMAIL or jsoc_email
@@ -1071,10 +519,8 @@ import os.path
 import sys
 
 # import ADAPTClient
-import matplotlib as mpl
 
 # mpl.use('qt5agg')
-import matplotlib.pyplot as plt  # Import libraries
 from rich import print
 
 # from sunpy.net.dataretriever import GenericClient
@@ -1122,6 +568,10 @@ def get_magnetogram_file(
     Returns:
         None
     """
+    import drms
+    import sunpy
+    import sunpy.coordinates
+    from sunpy.net import Fido, attrs as a
 
     # Set the download account
     jsoc_email = (
@@ -1210,6 +660,8 @@ def get_ADAPT_file(
     Returns:
         None
     """
+    import sunpy
+    import sunpy.coordinates
 
     ## Parse the Dates
     # Set the Carrington rotation number
@@ -1325,6 +777,7 @@ def print_adapt_maps(adapt_maps):
 
 
 def plot_all_adapt(adapt_maps):
+    import matplotlib.pyplot as plt
     from matplotlib import gridspec
 
     fig = plt.figure(figsize=(7, 8))
@@ -1339,6 +792,8 @@ def plot_all_adapt(adapt_maps):
 
 
 def plot_mean_adapt(mean_adapt):
+    import matplotlib.pyplot as plt
+
     map_mean = np.nanmean(mean_adapt)
     map_std = np.std(mean_adapt)
     plt.imshow(mean_adapt, vmin=map_mean - 2 * map_std, vmax=map_mean + 2 * map_std)
@@ -1522,6 +977,8 @@ def fix_header_ADAPT(useheader, image):
 
 def plot_raw_magnetogram(fits_path, data, small_image):
     # Save the high resolution image as a grayscale PNG
+    import matplotlib.pyplot as plt
+
     plt.axis("off")
     high_res_output_path = fits_path.replace(".fits", ".png")
     fig = plt.gcf()
@@ -1827,147 +1284,13 @@ def parse_big_dict(big_dict, field="vel1", vmin=VMIN, vmax=VMAX):
     )
 
 
-# A quick function to read output FLUX world data
-
-# Import libraries
-import numpy
+# A quick function to read output FLUX world data (one shared parser, fluxpype/worldio.py; audit A2-06)
 
 
 def rdworld(filename):
+    from fluxpype.science.read_world import rdworld as _rdworld
 
-    # Some quick testing on storing this data in a class object
-    class world(object):
-
-        def __init__(self):
-            self.fc = self.fc()
-            self.fx = self.fx()
-
-        # Flux concentrations
-        class fc:
-            def __init__(self):
-                self.id = []
-                self.x = []
-                self.y = []
-                self.z = []
-                self.fl = []
-
-        def add_fc(self, id, x, y, z, fl):
-            self.fc.id.append(id)
-            self.fc.x.append(x)
-            self.fc.y.append(y)
-            self.fc.z.append(z)
-            self.fc.fl.append(fl)
-
-        # Fluxons
-        class fx:
-            def __init__(self):
-                self.id = []
-                self.fc0 = []
-                self.fc1 = []
-                self.fl = []
-                self.x = []
-                self.y = []
-                self.z = []
-
-        def add_fx(self, id, fc0, fc1, fl, r0, r1, x, y, z):
-            self.fx.id.append(id)
-            self.fx.fc0.append(fc0)
-            self.fx.fc1.append(fc1)
-            self.fx.fl.append(fl)
-            self.fx.x.append(numpy.array([r0[0]] + x + [r1[0]]))
-            self.fx.y.append(numpy.array([r0[1]] + y + [r1[1]]))
-            self.fx.z.append(numpy.array([r0[2]] + z + [r1[2]]))
-
-    # Let there be light
-    w = world()
-
-    # Now actually go about reading the data
-    df = open(filename, "r")
-
-    # Initialize data storage
-    ln_id = []
-    ln_fc0 = []
-    ln_fc1 = []
-    ln_fl = []
-    ln_r0 = []
-    ln_r1 = []
-
-    vx_lid = []
-    vx_id = []
-    vx_pos = []
-    vx_x = []
-    vx_y = []
-    vx_z = []
-
-    for rl in df:
-        sl = rl.strip().split()
-
-        # Skip ahead for blank lines
-        if len(sl) == 0:
-            continue
-
-        # Read out flux concentrations
-        if sl[0] == "NEW":
-            w.add_fc(int(sl[1]), numpy.double(sl[2]), numpy.double(sl[3]), numpy.double(sl[4]), numpy.double(sl[5]))
-
-        # Read out fluxon data
-        if sl[0] == "LINE":
-            if int(sl[1]) > 0:
-                ln_id.append(int(sl[1]))
-                ln_fc0.append(int(sl[4]))
-                ln_fc1.append(int(sl[5]))
-                ln_fl.append(numpy.double(sl[6]))
-                ln_r0.append([numpy.double(sl[7]), numpy.double(sl[8]), numpy.double(sl[9])])
-                ln_r1.append([numpy.double(sl[10]), numpy.double(sl[11]), numpy.double(sl[12])])
-
-        # Read out vertex points
-        if sl[0] == "VERTEX":
-            vx_lid.append(int(sl[1]))
-            vx_id.append(int(sl[2]))
-            vx_pos.append(int(sl[3]))
-            vx_x.append(numpy.double(sl[4]))
-            vx_y.append(numpy.double(sl[5]))
-            vx_z.append(numpy.double(sl[6]))
-
-        # Exit on neighbor information
-        if "VNEIGHBOR" in sl[0]:
-            break
-
-    df.close()
-
-    # Convert lists into numpy arrays
-    ln_id = numpy.array(ln_id)
-    ln_fc0 = numpy.array(ln_fc0)
-    ln_fc1 = numpy.array(ln_fc1)
-    ln_fl = numpy.array(ln_fl)
-    ln_r0 = numpy.array(ln_r0)
-    ln_r1 = numpy.array(ln_r1)
-
-    vx_lid = numpy.array(vx_lid)
-    vx_id = numpy.array(vx_id)
-    vx_pos = numpy.array(vx_pos)
-    vx_x = numpy.array(vx_x)
-    vx_y = numpy.array(vx_y)
-    vx_z = numpy.array(vx_z)
-
-    # Parse the line and vertex lists and create fluxon objects
-    for lid in ln_id:
-        wl = numpy.where(ln_id == lid)[0]
-        wv = numpy.where(vx_lid == lid)[0]
-
-        w.add_fx(
-            lid,
-            ln_fc0[wl][0],
-            ln_fc1[wl][0],
-            ln_fl[wl][0],
-            ln_r0[wl, :][0].tolist(),
-            ln_r1[wl, :][0].tolist(),
-            vx_x[wv].tolist(),
-            vx_y[wv].tolist(),
-            vx_z[wv].tolist(),
-        )
-
-    return w
+    return _rdworld(filename)
 
 
 # A quick comment on reading FLUX output world files:

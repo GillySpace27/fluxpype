@@ -14,12 +14,15 @@ from pathlib import Path
 from typing import Any, Dict, List, Literal, Optional, Union
 from urllib.parse import parse_qs, quote, urlsplit
 
+from fastapi.encoders import jsonable_encoder
+from fastapi.exceptions import RequestValidationError
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field, ValidationError
 
 from . import config_io, covers, external_runs, handoff, paths, plotrun, scene_jobs
-from ..scenes import store as scene_store
+from ..scenes import design as scene_design, store as scene_store
 from .agent_log import AgentLog
 from .backends.fake import SCENARIOS
 from .cache import Cache, CacheError
@@ -27,9 +30,10 @@ from .conversations import ConversationError, Conversations
 from .health import Health
 from .presets import PresetError
 from .proposals import TOOLS as PROPOSAL_TOOLS, ProposalError, ProposalStore
-from .monitor import STAGES, first_match_for_context
+from .. import stages as stage_manifest
+from .monitor import first_match_for_context
 from .notify import Notifier, clean_id
-from .scheduler import RUN_ID_RE, Scheduler, SchedulerConflict, SchedulerError
+from .scheduler import RUN_ID_RE, Scheduler, SchedulerConflict, SchedulerError, SchedulerNotFound
 from .sysmon import SysMon
 
 COOKIE = "flux_plumber"
@@ -37,7 +41,7 @@ COOKIE_MAX_AGE = 60 * 60 * 24 * 30
 APP_DOMAIN = "plumber.localhost"  # *.localhost always resolves to loopback (RFC 6761)
 PUBLIC_FILES = {"/manifest.webmanifest", "/sw.js", "/login", "/favicon.ico"}
 PUBLIC_PREFIXES = ("/assets/", "/icons/")
-# results product id -> pipeline stage id (monitor.STAGES)
+# results product id -> pipeline stage id (fluxpype/stages.py)
 PRODUCT_STAGE = {"relaxed_world": "relax"}
 
 IMAGE_TYPES = {
@@ -47,6 +51,67 @@ IMAGE_TYPES = {
     ".gif": "image/gif",
     ".webp": "image/webp",
 }
+
+# Response types and statuses that gzip must never touch: already compressed, streamed, or byte-ranged.
+_NO_GZIP_TYPES = ("image/", "video/", "audio/", "application/octet-stream", "application/fits", "application/zip")
+_NO_GZIP_EXACT = {"application/gzip", "application/x-gzip", "text/event-stream"}
+
+
+def _gzip_refused(accept_encoding: str) -> bool:
+    """True when the client sent `gzip;q=0` (Starlette only looks for the word gzip)."""
+    for part in accept_encoding.split(","):
+        name, _, params = part.partition(";")
+        if name.strip().lower() == "gzip":
+            q = params.replace(" ", "").lower()
+            if q.startswith("q="):
+                try:
+                    return float(q[2:]) == 0.0
+                except ValueError:
+                    return False
+    return False
+
+
+class _NoGzipMarker:
+    """Inside GZipMiddleware: tags responses that must stay as they are with `Content-Encoding: identity`,
+    which Starlette treats as already encoded and so leaves alone (any version, no exclusion list needed)."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        async def guarded(message):
+            if message["type"] == "http.response.start":
+                headers = [(k, v) for k, v in message.get("headers", [])]
+                names = {k.lower(): v for k, v in headers}
+                ctype = names.get(b"content-type", b"").decode("latin-1").split(";")[0].strip().lower()
+                if b"content-encoding" not in names and (
+                    message["status"] == 206
+                    or ctype in _NO_GZIP_EXACT
+                    or ctype.startswith(_NO_GZIP_TYPES)
+                    or ctype.endswith("/fits")
+                ):
+                    message = {**message, "headers": headers + [(b"content-encoding", b"identity")]}
+            await send(message)
+
+        await self.app(scope, receive, guarded if scope["type"] == "http" else send)
+
+
+class SelectiveGZip:
+    """GZipMiddleware (bodies of 2 KiB and up) that steps aside for Range requests, `gzip;q=0`, partial (206)
+    responses, and images, video, FITS, archives and event streams (audit A3-05)."""
+
+    def __init__(self, app):
+        self.plain = app
+        self.gzip = GZipMiddleware(_NoGzipMarker(app), minimum_size=2048)
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] == "http":
+            headers = {k.lower(): v for k, v in scope["headers"]}
+            if b"range" in headers or _gzip_refused(headers.get(b"accept-encoding", b"").decode("latin-1")):
+                return await self.plain(scope, receive, send)
+        await self.gzip(scope, receive, send)
+
+
 WEB_DIR = Path(__file__).resolve().parent / "web" / "dist"
 
 
@@ -61,6 +126,22 @@ def icon_version() -> str:
         except OSError:
             pass
     return h.hexdigest()[:10]
+
+
+# Fields of a task state that move with the clock alone. The page computes them from `started` and
+# `last_change`, so they must not make a push (A4-07).
+CLOCK_FIELDS = ("observed_at", "elapsed_s")
+
+
+def state_change_key(state: Dict[str, Any]) -> str:
+    """What decides whether a task_state frame is worth sending: the state without its clock-driven fields."""
+    s = {k: v for k, v in clean(state).items() if k not in CLOCK_FIELDS}
+    src = s.get("sources")
+    if isinstance(src, dict):
+        s["sources"] = {
+            k: ({kk: vv for kk, vv in v.items() if kk != "age_s"} if isinstance(v, dict) else v) for k, v in src.items()
+        }
+    return json.dumps(s, sort_keys=True, default=str)
 
 
 def clean(obj: Any) -> Any:
@@ -96,6 +177,32 @@ def tail_file(path: str, size: int, offset: int, limit: int) -> Dict[str, Any]:
 
 def reply(obj: Any, status: int = 200) -> JSONResponse:
     return JSONResponse(clean(obj), status_code=status)
+
+
+# One status, one stable machine-readable `code` (A3-08). Every error body is {"detail": text, "code": code}: clients
+# branch on `code`, people read `detail`. 404 is for an unknown id only; 409 is for a state conflict only.
+ERROR_CODES = {
+    400: "invalid",
+    401: "unauthorized",
+    403: "forbidden",
+    404: "not_found",
+    405: "method_not_allowed",
+    409: "conflict",
+    410: "gone",
+    415: "unsupported",
+    422: "invalid",
+    429: "busy",
+    500: "internal",
+    503: "unavailable",
+}
+
+
+def error_code(status: int) -> str:
+    return ERROR_CODES.get(status, "internal" if status >= 500 else "invalid")
+
+
+def error_reply(status: int, detail: Any, headers: Optional[Dict[str, str]] = None) -> JSONResponse:
+    return JSONResponse({"detail": detail, "code": error_code(status)}, status_code=status, headers=headers)
 
 
 class ExternalRunIn(BaseModel):
@@ -191,6 +298,11 @@ class DataDirIn(BaseModel):
 
 class SceneIn(BaseModel):
     spec: Dict[str, Any]
+
+
+class SceneValidateIn(BaseModel):
+    spec: Dict[str, Any]
+    compare_with: Optional[str] = None  # a saved scene id: also say whether the two are a fair pair
 
 
 class SceneEditBody(BaseModel):
@@ -366,6 +478,7 @@ def create_app(
                 task.cancel()
 
     app = FastAPI(title="Fluxpype Plumber", docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
+    app.add_middleware(SelectiveGZip)
     allowed = {h.lower() for h in allowed_hosts}
     sched = scheduler
     caches: Dict[str, Cache] = {}
@@ -380,6 +493,7 @@ def create_app(
 
     sched.on_change = on_sched_change
     # the event log: runs in the loop whether or not a browser is connected (notify.py)
+    boot_id = uuid.uuid4().hex  # new for every server process; a tab that sees it change reloads for the new bundle
     notifier = Notifier(sched, publish=lambda ev: hub.publish("event", ev), version=version, stall_after=stall_after)
     app.state.notifier = notifier
     waits: Dict[str, int] = {}  # concurrent long polls of GET /api/events, per session (or client address)
@@ -455,9 +569,9 @@ def create_app(
         if path.startswith("/api/"):
             request.state.role = role_of(request.cookies, request.headers)
             if request.state.role is None:
-                return JSONResponse({"detail": f"missing or wrong token; open {token_hint}"}, status_code=401)
+                return error_reply(401, f"missing or wrong token; open {token_hint}")
             if request.method not in ("GET", "HEAD", "OPTIONS") and not origin_ok(request.headers):
-                return JSONResponse({"detail": "cross-origin request refused"}, status_code=403)
+                return error_reply(403, "cross-origin request refused")
             client = client_of(request) or None
             # a second lock behind the CLI: the Ask bar's MCP server may only read and store proposals
             if (
@@ -471,7 +585,7 @@ def create_app(
                     and path.endswith("/withdraw")
                 )
             ):
-                return JSONResponse({"detail": "the Ask bar is read-only; a person clicks a card"}, status_code=403)
+                return error_reply(403, "the Ask bar is read-only; a person clicks a card")
             if client == "mcp-heartbeat":  # the MCP server is up and reaches us: not a tool call, so no flash
                 agent_alive()
             elif client in ("mcp", "ask"):  # an AI agent via the MCP server, or the Ask bar's own copy of it
@@ -513,8 +627,19 @@ def create_app(
             caches[data_dir] = Cache(data_dir)
         return caches[data_dir]
 
-    def fail(e: Exception, code: int = 400):
+    def fail(e: Exception, code: Optional[int] = None):
+        """Raise the HTTP error for `e`. Without `code` the class decides: not found 404, conflict 409, else 400."""
+        if code is None:
+            code = 404 if isinstance(e, SchedulerNotFound) else 409 if isinstance(e, SchedulerConflict) else 400
         raise HTTPException(status_code=code, detail=str(e))
+
+    @app.exception_handler(HTTPException)
+    async def http_error(request: Request, exc: HTTPException):  # also Starlette's own 404/405
+        return error_reply(exc.status_code, exc.detail, exc.headers)
+
+    @app.exception_handler(RequestValidationError)
+    async def invalid_request(request: Request, exc: RequestValidationError):
+        return error_reply(422, jsonable_encoder(exc.errors()))
 
     def spark(task_id: str, n: int = 60) -> List[float]:
         t = sched.store.get_task(task_id)
@@ -542,7 +667,7 @@ def create_app(
                 "active_backend": sched.active_backend,
                 "sandboxed": sched.is_sandboxed(),
                 "scenarios": list(SCENARIOS) if "fake" in sched.backends else [],
-                "stages": [{"id": s, "label": l} for s, l in STAGES],
+                "stages": stage_manifest.public(),
                 "forbidden_keys": sorted(config_io.FORBIDDEN_KEYS),
                 "agent": (
                     None
@@ -640,9 +765,10 @@ def create_app(
     sysmon = SysMon(volumes, job_groups, ask_mod.token_rate, lambda: ask_mod.plan(str(sched.home)))
 
     @app.get("/api/system")
-    def system(procs: bool = False):
-        """CPU, memory, network, disk, GPU and storage for the sidebar monitor; procs=1 adds the busiest processes."""
-        return reply(sysmon.snapshot(procs))
+    def system(procs: bool = False, since: Optional[float] = None):
+        """CPU, memory, network, disk, GPU and storage for the sidebar monitor; procs=1 adds the busiest processes.
+        `since` (a sample time) trims `history` to the newer samples, so a poll sends one sample, not 120."""
+        return reply(sysmon.snapshot(procs, since))
 
     class AskIn(BaseModel):
         question: str = Field(min_length=1, max_length=2000)
@@ -998,6 +1124,29 @@ def create_app(
         except scene_store.SceneError as e:
             fail(e)
 
+    @app.post("/api/scenes/validate")
+    def scene_validate(body: SceneValidateIn):
+        """Read-only: compile an unsaved spec and run its construction checks (same function as the MCP tool). An
+        invalid spec answers 200 with ok false and the problem; nothing is saved."""
+        other = None
+        if body.compare_with:
+            row = scene_store.get(sched.data_dir(), body.compare_with)
+            if not row:
+                raise HTTPException(404, "unknown scene in compare_with")
+            other = row["spec"]
+        try:
+            return reply(scene_design.validate(body.spec, other, body.compare_with or ""))
+        except scene_store.SceneError as e:
+            fail(e)
+
+    @app.post("/api/scenes/preview")
+    def scene_preview(body: SceneIn):
+        """Read-only: the compiled world of an unsaved spec in brief (same function as the MCP tool)."""
+        try:
+            return reply(scene_design.preview(body.spec))
+        except scene_store.SceneError as e:
+            fail(e)
+
     def _scene_edit(body: SceneEditIn, author: str, dry_run: bool = False):
         try:
             if dry_run:
@@ -1087,7 +1236,7 @@ def create_app(
         try:
             return reply(sched.retry_job(job_id, by=by))
         except SchedulerError as e:
-            fail(e, 409)
+            fail(e)
 
     @app.post("/api/jobs/{job_id}/retry")
     def retry_job(job_id: str, request: Request):
@@ -1098,7 +1247,7 @@ def create_app(
         try:
             sched.delete_job(job_id)
         except SchedulerError as e:
-            fail(e, 409)
+            fail(e)
         return reply({"deleted": job_id})
 
     def job_or_404(job_id: str) -> Dict[str, Any]:
@@ -1160,17 +1309,24 @@ def create_app(
     def results_for(t: Dict[str, Any]) -> Dict[str, Any]:
         from .results import task_results
 
-        out = task_results(sched.probe_context(t), t.get("started"), t.get("ended"), sched.posthoc_outputs(t))
+        try:
+            state = sched.task_state(t["id"])
+        except Exception:  # noqa: BLE001
+            state = {}
+        out = task_results(
+            sched.probe_context(t),
+            t.get("started"),
+            t.get("ended"),
+            sched.posthoc_outputs(t),
+            artifacts=state.get("artifacts"),
+        )
         runs = sched.list_plot_runs(t["id"])
         for c in out["catalog"]:  # the newest attempt that mentions each plot
             last = next(((r, p) for r in runs for p in r["plots"] if p["id"] == c["id"]), None)
             c["last_run"] = (
                 {"id": last[0]["id"], "status": last[1]["status"], "detail": last[1]["detail"]} if last else None
             )
-        try:
-            stages = {s["id"]: s["status"] for s in sched.task_state(t["id"]).get("stages", [])}
-        except Exception:  # noqa: BLE001
-            stages = {}
+        stages = {s["id"]: s["status"] for s in state.get("stages", [])}
         for prod in out["products"]:
             prod["stage_status"] = stages.get(PRODUCT_STAGE.get(prod["id"], prod["id"]))
         return out
@@ -1181,6 +1337,42 @@ def create_app(
         if not t:
             raise HTTPException(404, "unknown task")
         return reply({"task_id": task_id, "job_id": t["job_id"], **results_for(t)})
+
+    @app.get("/api/tasks/{task_id}/images")
+    def task_images_view(task_id: str):
+        """The task's image files as one list, headline first (A4-04). The MCP tools pass this through."""
+        from .results import image_list
+
+        t = sched.store.get_task(task_id)
+        if not t:
+            raise HTTPException(404, "unknown task")
+        out = results_for(t)
+        return reply({"task_id": task_id, "headline": out.get("headline"), "images": image_list(out)})
+
+    @app.get("/api/tasks/{task_id}/compare")
+    def task_compare(task_id: str, channel: Optional[str] = None, size: int = 512, arrays: bool = True):
+        """FLUXlight against AIA for one channel (A4-03): both images at a display size, the shared WCS, the summary
+        numbers aia.compare gives, and the shared stretch. Without an AIA file on disk it says so and sends the model.
+        """
+        from . import compare
+
+        t = sched.store.get_task(task_id)
+        if not t:
+            raise HTTPException(404, "unknown task")
+        if channel is not None and not channel.isdigit():
+            raise HTTPException(400, "channel is an AIA wavelength such as 193")
+        res = results_for(t)
+        try:
+            state = sched.task_state(task_id)
+        except Exception:  # noqa: BLE001
+            state = {}
+        try:
+            body = compare.for_task(
+                res["products"], state.get("artifacts"), res["data_dir"], channel, size, cr=t.get("cr"), arrays=arrays
+            )
+        except Exception as e:  # noqa: BLE001 - a bad FITS header should read as a message, not a 500
+            raise HTTPException(422, f"could not compare these images: {e}")
+        return reply({"task_id": task_id, "cr": t.get("cr"), **body})
 
     @app.get("/api/jobs/{job_id}/files")
     def job_files(job_id: str):
@@ -1221,9 +1413,10 @@ def create_app(
     @app.get("/api/tasks/{task_id}")
     def task(task_id: str):
         try:
-            return reply(sched.task_state(task_id))
+            state = sched.task_state(task_id)
         except SchedulerError as e:
             fail(e, 404)
+        return reply({**state, "headline": headline_for(sched.store.get_task(task_id), state)})
 
     @app.post("/api/tasks/{task_id}/cancel")
     def cancel_task(task_id: str):
@@ -1754,8 +1947,7 @@ def create_app(
         if wait and store.last_seq() <= since:
             who = clean_id(request.headers.get("x-flux-session")) or (request.client.host if request.client else "?")
             if waits.get(who, 0) >= 4 or sum(waits.values()) >= 64:
-                busy = {"detail": "too many waiting requests"}
-                return JSONResponse(busy, status_code=429, headers={"Retry-After": "5"})
+                return error_reply(429, "too many waiting requests", {"Retry-After": "5"})
             waits[who] = waits.get(who, 0) + 1
             try:
                 end = time.monotonic() + wait
@@ -1780,6 +1972,16 @@ def create_app(
         hub.publish("events_read", sched.store.event_counts())
         return reply({**event_reply([]), "acked": n})
 
+    def headline_for(t: Dict[str, Any], state: Dict[str, Any]) -> Optional[str]:
+        """The task's headline image as an absolute path: the same rule Results uses (A3-07)."""
+        from .results import task_headline
+
+        ctx = sched.probe_context(t)
+        rel = task_headline(ctx, t.get("started"), t.get("ended"), state.get("artifacts"))
+        if rel and ctx and not os.path.isabs(rel):
+            return os.path.join(ctx.data_dir, rel)
+        return rel
+
     @app.get("/api/overview")
     def overview():
         running = []
@@ -1797,13 +1999,13 @@ def create_app(
         for t in sched.store.recent_finished(12):
             job = sched.store.get_job(t["job_id"])
             state = sched.task_state(t["id"])
-            arts = [a for a in state.get("artifacts", []) if a.get("path")]
+            head = headline_for(t, state)
             ok_stages = sum(1 for s in state.get("stages", []) if s["status"] == "ok")
             recent.append(
                 {
                     **sched.task_row_view(t),
                     "profile": job["profile"],
-                    "thumb": arts[-1]["path"] if arts else None,
+                    "thumb": head,
                     "stages_ok": ok_stages,
                     "stages": [
                         {"id": s["id"], "status": s["status"], "source": s["source"]} for s in state.get("stages", [])
@@ -2133,7 +2335,9 @@ def create_app(
         hub.clients.add(q)
         sender = None
         try:
-            await sock.send_text(json.dumps({"type": "hello", "data": {"version": version, "demo": demo}}))
+            await sock.send_text(
+                json.dumps({"type": "hello", "data": {"version": version, "demo": demo, "boot": boot_id}})
+            )
             sender = asyncio.create_task(_pump(sock, q))
             while True:
                 await sock.receive_text()  # ignore client messages; detects disconnect
@@ -2152,8 +2356,7 @@ def create_app(
     def push_states() -> None:
         for t in sched.store.tasks_with_status("running"):
             state = sched.task_state(t["id"])
-            # observed_at changes every poll; compare without it
-            key = json.dumps({k: v for k, v in clean(state).items() if k != "observed_at"}, sort_keys=True, default=str)
+            key = state_change_key(state)  # clock-driven fields (elapsed_s, age_s, observed_at) are left out
             if last_state.get(t["id"]) != key:
                 last_state[t["id"]] = key
                 hub.publish("task_state", state)
