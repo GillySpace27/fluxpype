@@ -120,6 +120,18 @@ def prep_aia(path, out):
     return out
 
 
+def _spherical_screen(observer):
+    """sunpy's spherical-screen context: ``SphericalScreen`` (sunpy >= 6), else the older classmethod."""
+    try:
+        from sunpy.coordinates import SphericalScreen
+
+        return SphericalScreen(observer)
+    except ImportError:
+        from sunpy.coordinates import Helioprojective
+
+        return Helioprojective.assume_spherical_screen(observer)
+
+
 def compare(model_path, aia_path, channel=193, out=None, png=True):
     """Reproject AIA onto the model's grid and write AIA_REPROJ, MODEL and LOG_RATIO. Returns (out, summary)."""
     import sunpy.map
@@ -134,7 +146,11 @@ def compare(model_path, aia_path, channel=193, out=None, png=True):
     target = WCS(mhdr)
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        rep = aia.reproject_to(target, algorithm="adaptive", return_footprint=False)
+        # Off-limb pixels have no point on the solar surface, so a plain reprojection returns NaN for all of them
+        # (the whole corona above the limb was dropped). A spherical screen at the observer's distance keeps them;
+        # on the disk it gives the same answer.
+        with _spherical_screen(aia.observer_coordinate):
+            rep = aia.reproject_to(target, algorithm="adaptive", return_footprint=False)
     a = np.asarray(rep.data, float)
     ok = np.isfinite(a) & (a > 0) & (model > 0)
     # Constant images give a NaN correlation by design; cranmer_wind/tempest set np.seterr(...="raise") at import and
