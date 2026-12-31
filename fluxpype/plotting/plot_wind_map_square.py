@@ -472,7 +472,7 @@ def plot_wind_map_latitude(configs):
     for unique_value in unique_fid:
         index = np.where(ffid == unique_value)[0][0]
         polar.append(pol[index])
-    polarity = np.array(polar)
+    polarity = np.array(polar)[np.searchsorted(unique_fid, fid)]  # by id: fluxons with no wind solution have no row
 
     import matplotlib.gridspec as gridspec
 
