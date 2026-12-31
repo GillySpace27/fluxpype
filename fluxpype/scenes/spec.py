@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import math
 from dataclasses import asdict, dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -34,7 +35,8 @@ class PlanarArcadeSpec:
     centred on y = 0. `shear_offset` moves the whole negative row along y (the footpoints themselves are sheared);
     `pairing` is an explicit list saying which negative footpoint each positive one connects to (connectivity is a
     hand-set input here, not something FLUX derives). Each line is an arc whose height is `height_ratio` times half
-    its chord length, capped at `max_height`.
+    its chord length, capped at `max_height`. At most one of `lid_height` (B2 plane) and `wall_radius` (B2 vertical
+    cylinder, no top, so the field can rise freely inside it) may be set.
     """
 
     name: str = "planar-arcade"
@@ -52,6 +54,7 @@ class PlanarArcadeSpec:
     # "arc": semicircles between hand-paired footpoints. "potential": field lines of the footpoints' own
     # current-free field, traced (scenes/potential_trace.py); the pairing is then derived, so `pairing` must be None.
     seed: str = "arc"
+    wall_radius: Optional[float] = None  # a B2 cylinder about x = y = 0, open at the top; None = no wall
     notes: str = ""
     schema: int = field(default=SCHEMA)
 
@@ -76,6 +79,12 @@ class PlanarArcadeSpec:
             raise ValueError("pairing must be a permutation of 0..n_lines-1")
         if self.lid_height is not None and self.lid_height <= self.max_height * 1.2:
             raise ValueError("lid_height must clear max_height by at least 20 percent")
+        if self.wall_radius is not None:
+            if self.lid_height is not None:
+                raise ValueError("FLUX has one second boundary (B2): use a lid or a wall, not both")
+            far = max(math.hypot(x, y) for row in self.footpoints() for x, y in row)
+            if not self.wall_radius >= far * 1.2:
+                raise ValueError(f"wall_radius must clear the farthest footpoint ({far:g}) by at least 20 percent")
         if self.seed == "potential" and self.lid_height is not None:
             top = self.potential()["top_z"]
             if top >= self.lid_height:
@@ -118,4 +127,6 @@ class PlanarArcadeSpec:
         d["pairing"] = self.pairs()
         if self.seed == "arc":
             d.pop("seed")  # scenes saved before seeds existed keep their hash
+        if self.wall_radius is None:
+            d.pop("wall_radius")  # scenes saved before walls existed keep their hash
         return hashlib.sha256(json.dumps(d, sort_keys=True).encode()).hexdigest()[:12]

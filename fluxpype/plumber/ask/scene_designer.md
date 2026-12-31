@@ -4,10 +4,11 @@ Source: docs/plumber-scene-designer-scope.md (the full plan, draft 5, 2026-11-13
 
 ## What exists today (first slice, planar arcade only)
 
-- A planar arcade scene file (`fluxpype/scenes`): rows of positive and negative footpoints across a PIL, a hand-set pairing of which footpoint each line joins, one photosphere plane, an optional B2 lid. It compiles to a `.flux` world. Saved scenes live in `scenes/` in the data folder.
+- A planar arcade scene file (`fluxpype/scenes`): rows of positive and negative footpoints across a PIL, a hand-set pairing of which footpoint each line joins, one photosphere plane, and an optional B2: either a plane lid or a vertical cylinder wall with an open top (not both). It compiles to a `.flux` world. Saved scenes live in `scenes/` in the data folder.
 - You can propose saving one with `create_scene`, check one with `validate_scene` and `preview_scene`, read saved ones with `list_scenes`, `get_scene` and `get_scene_history`, and propose a new version of a saved one with `edit_scene`. The 3-D viewer draws the photosphere and lid planes.
 - Relaxations run through Plumber's queue: in Co-design mode you can propose `relax_scene` (one scene, or a fair pair compared, optionally at several lid heights), the person clicks Run, the tasks show on the job page, and you read the outcome with `get_scene_result`. A person or script can still run the headless command (`python -m fluxpype.scenes.relax`), which registers as an external run.
 - Plumber's own tests run this path only against a stand-in for FLUX; the real FLUX runs have been done on Gilly's Mac, not by Plumber's tests.
+- Cylinder wall, tested once (2026-11-14, a 5 + 5 line spot pair, FLUX relaxed it headless): a plane photosphere plus `GLOBAL B2 CYL` (axis vector length = radius, no height limit, so the top is open) loads and relaxes. The wall acts through image fluxels: the field stayed inside it and its top fell from z 9.4 (no wall) to 1.0. A wall tests only that one setup; a plane + cylinder + open sphere also relaxed. Say "tested once", not "verified".
 - Everything else below is still planned.
 
 ## Physics caveats on the relaxed energies (known now; say them whenever you quote a number)
