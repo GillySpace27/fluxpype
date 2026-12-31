@@ -33,9 +33,15 @@ def test_polarity_follows_the_fluxon_id_when_a_wind_row_is_missing(tmp_path, mon
     ids = [i for i in range(40) if i != 7]
     wind = [[i, 0.1 * i, 1.0, 0.1 * i, 1.0, 50 + i, 700 + i % 5, 2.0, 3.0] for i in ids]
     np.savetxt(tmp_path / "wind.dat", wind)
-    np.savetxt(tmp_path / "floc.dat", [[i, i + 100, 0, 0, 1.01] for i in range(40) for _ in range(2)])  # polarity = id + 100
+    np.savetxt(
+        tmp_path / "floc.dat", [[i, i + 100, 0, 0, 1.01] for i in range(40) for _ in range(2)]
+    )  # polarity = id + 100
     cycle.generate_clean_wind_data(
-        str(tmp_path / "wind.dat"), str(tmp_path / "floc.dat"), "parker", str(tmp_path / "out.npy"), str(tmp_path / "out.txt")
+        str(tmp_path / "wind.dat"),
+        str(tmp_path / "floc.dat"),
+        "parker",
+        str(tmp_path / "out.npy"),
+        str(tmp_path / "out.txt"),
     )
     out = np.load(tmp_path / "out.npy")
     np.testing.assert_allclose(out[8] - 100, out[3] - 50)  # vel0 = id + 50 in the same row
