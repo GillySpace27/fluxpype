@@ -73,6 +73,18 @@ def build_parser() -> argparse.ArgumentParser:
         "with it (--python, --port, --home, --config); run it from a shell where FLUX works",
     )
     p.add_argument("--uninstall", action="store_true", help="macOS: remove the launchd agent (the Plumber stops)")
+    p.add_argument(
+        "--install-app",
+        action="store_true",
+        help="macOS: create ~/Applications/Plumber.app to start backend + frontend in one click "
+        "and register plumber://start for the offline page",
+    )
+    p.add_argument("--uninstall-app", action="store_true", help="macOS: remove ~/Applications/Plumber.app")
+    p.add_argument(
+        "--launch",
+        action="store_true",
+        help="ensure the Plumber backend is running for --home, then open the frontend (unless --no-browser)",
+    )
     p.add_argument("--status", action="store_true", help="show the address, process and launchd agent state")
     p.add_argument(
         "--stop",
@@ -222,7 +234,16 @@ def stop_running(home: Path, wait_s: float = 10.0) -> int:
 
 def main(argv=None) -> int:
     args = build_parser().parse_args(argv)
-    if args.stop or args.open or args.status or args.install or args.uninstall:
+    if (
+        args.stop
+        or args.open
+        or args.status
+        or args.install
+        or args.uninstall
+        or args.install_app
+        or args.uninstall_app
+        or args.launch
+    ):
         if args.home:
             os.environ["FLUX_PLUMBER_HOME"] = str(Path(args.home).expanduser())
         from . import macapp, paths
@@ -236,6 +257,12 @@ def main(argv=None) -> int:
             return macapp.print_status(home)
         if args.uninstall:
             return macapp.uninstall(home)
+        if args.install_app:
+            return macapp.install_app(args, home)
+        if args.uninstall_app:
+            return macapp.uninstall_app(home)
+        if args.launch:
+            return macapp.launch(args, home)
         return macapp.install(args, home)
     try:
         import uvicorn
