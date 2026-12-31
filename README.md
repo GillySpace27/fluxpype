@@ -12,63 +12,11 @@ FLUXpype is derived from FLUX ([fluxon-mhd](https://github.com/lowderchris/fluxo
 
 ## Installation
 
-FLUX has two halves: the **core** (a C library with Perl/PDL bindings, in
-[fluxon-mhd](https://github.com/lowderchris/fluxon-mhd)) and this **Python wrapper**.
+On Ubuntu, Debian or a Mac, one command installs both halves of FLUX: the **core** (a C library with Perl/PDL
+bindings, [fluxon-mhd](https://github.com/GillySpace27/fluxon-mhd)) and this **Python wrapper**.
 
-1. **Build the core** by following the guide for your platform in
-   [fluxon-mhd/doc](https://github.com/lowderchris/fluxon-mhd/tree/main/doc).
-   It is done when, in a *new* terminal, `perl -MPDL -MFlux -e1` prints nothing and returns,
-   and `perl -e 'require Inline::C; require Inline::Pdlpp'` does too (the footpoint and
-   wind code needs both Inline modules; `flux-doctor` checks the same pair).
-
-   Build libflux with optimization: the default build has no `-O` flag, and an
-   `-O2` build makes every relax about 1.5x faster with byte-identical golden
-   output (measured on two fixtures, 1.46x to 1.65x). From the fluxon-mhd checkout:
-
-   ```sh
-   make everything CFLAGS="-I../include -g -fPIC -O2"
-   ```
-
-   Link-order trap: Perl links with `-L/usr/local/lib` first, so an older
-   `/usr/local/lib/libflux.a` is linked silently instead of your new one. Remove
-   it first, or install to `/usr/local`. Not yet checked: the pdl half of
-   `make everything` with this override, and Mac clang. `flux-doctor` reports the
-   optimization level it can read from `libflux.a`.
-
-   > **Warning: do not run `make condaflux` (or `make condauninstall`).**
-   > The conda sections of the fluxon-mhd guides
-   > ([install-linux.md:57](https://github.com/lowderchris/fluxon-mhd/blob/main/doc/install-linux.md),
-   > [install-macos.md:65](https://github.com/lowderchris/fluxon-mhd/blob/main/doc/install-macos.md))
-   > tell you to. That target runs `lib/uninstall_condaflux.sh`, which does
-   > `rm -rf` on the first folder of `PDLLIB` and of `PERL5LIB` whenever its path
-   > contains "flux" (any case; `lib/uninstall_condaflux.sh` lines 14-29).
-   > A folder such as `~/vscode/fluxons/my-analysis` or `.../envs/fluxenv/...` is
-   > deleted with no prompt. On Ubuntu and Debian, where `/bin/sh` is dash, the
-   > target instead stops with `source: not found` and `Error 127`
-   > (`Makefile:70` runs `source` under `/bin/sh -c`). The fix belongs in
-   > fluxon-mhd and is not made yet.
-   >
-   > Safe build, from the fluxon-mhd checkout, with the conda env activated so
-   > its `perl` is first on `PATH`:
-   >
-   > ```sh
-   > ( unset PL_PREFIX PERL5LIB PDLLIB; FL_PREFIX="$CONDA_PREFIX" make everything )
-   > ```
-   >
-   > The parentheses run it in a subshell, so your own shell keeps its
-   > `PERL5LIB` and `PDLLIB`. Not yet checked: whether this build alone lets PDL
-   > find the FLUX autoload scripts (`simple_relaxer` and the others in the
-   > checkout's `pdl/PDL/`). If a relaxation says it cannot find one, add that
-   > folder to `PDLLIB`, for example
-   > `export PDLLIB="+$HOME/path/to/fluxon-mhd/pdl/PDL:$PDLLIB"`.
-   >
-   > With `PL_PREFIX` empty, `Makefile:24` passes an empty `INSTALL_BASE`, so
-   > `Flux.pm` is installed into that Perl's own site directory (already on its
-   > `@INC`) and no `PERL5LIB` line is needed. This is how the container's
-   > reference build was installed. Not yet tried inside a conda env on macOS;
-   > check with the `perl -MPDL -MFlux -e1` test above. Whatever you do, check
-   > `echo $PERL5LIB $PDLLIB` first and keep your own work out of any folder it lists.
-2. **Install fluxpype** (Python 3.10 to 3.13):
+1. **Install.** On a Mac, have [Homebrew](https://brew.sh) first. On an Intel Mac, use conda
+   instead (see the link below).
 
    ```sh
    git clone https://github.com/GillySpace27/fluxpype.git
@@ -76,14 +24,24 @@ FLUX has two halves: the **core** (a C library with Perl/PDL bindings, in
    ./install.sh
    ```
 
-   This creates `./.venv`, installs fluxpype into it with the Plumber and MCP
-   extras (one environment for the pipe, Plumber and its jobs), and runs `flux-doctor`,
-   which checks Python, Perl, PDL, Flux, gnuplot and the config, and prints
-   the fix for anything missing. Run `flux-doctor` again any time.
-3. **Set your JSOC email** in `fluxpype/config.ini` (`jsoc_email`) or as
+   This installs missing packages with `apt` or Homebrew, puts fluxpype in `./.venv` (Python 3.10 to 3.13, with the
+   Plumber and MCP extras), builds the core into `~/.local/flux` and relaxes a small world with it, then runs
+   `flux-doctor`, which checks every part and prints the fix for anything missing. Run `flux-doctor` again any time.
+
+   A FLUX that already works in your Perl is kept. `./install.sh --core` builds a fresh one beside it,
+   `--core-src DIR` builds it from your own fluxon-mhd checkout, `--perl PATH` builds it for another Perl (a conda
+   one, say), and `--help` lists the rest. No shell startup file is edited: the `.venv` gets its own `perl` with FLUX
+   on its path.
+   Other systems, conda and troubleshooting:
+   [fluxon-mhd/doc/install.md](https://github.com/GillySpace27/fluxon-mhd/blob/main/doc/install.md).
+
+   > **Warning:** in the original [lowderchris/fluxon-mhd](https://github.com/lowderchris/fluxon-mhd), do not run
+   > `make condaflux` or `make condauninstall`. They delete the first folder of `PDLLIB` and of `PERL5LIB`, with no
+   > question asked, whenever its path contains "flux". The fork used here has that fixed.
+2. **Set your JSOC email** in `fluxpype/config.ini` (`jsoc_email`) or as
    `JSOC_EMAIL`. JSOC only sends data to registered addresses
    ([register here](http://jsoc.stanford.edu/ajax/register_email.html)).
-4. **First run** (one rotation, 100 fluxons, about 10 minutes):
+3. **First run** (one rotation, 100 fluxons, about 10 minutes):
 
    ```sh
    source .venv/bin/activate

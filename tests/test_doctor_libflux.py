@@ -25,7 +25,7 @@ def test_check_warns_on_o0_with_exact_make_line_and_trap(tmp_path):
     f.write_bytes(O0)
     ok, detail, fix = doctor.libflux_check([str(f)])
     assert ok is None and "O0" in detail
-    assert 'make everything CFLAGS="-I../include -g -fPIC -O2"' in fix
+    assert "make everything OPT=-O2" in fix
     assert "/usr/local/lib/libflux.a" in fix and "-L/usr/local/lib" in fix
 
 

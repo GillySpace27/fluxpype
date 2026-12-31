@@ -20,7 +20,23 @@ def _run(cmd):
         return 1, str(e)
 
 
-O2_MAKE = 'make everything CFLAGS="-I../include -g -fPIC -O2"'
+O2_MAKE = "make everything OPT=-O2"
+INSTALL = "run ./install.sh in the fluxpype checkout (it installs PDL and FLUX; add --core to rebuild them)"
+# Perl modules the pipeline loads beyond PDL, Flux and Inline; without one, a run dies partway, at the stage using it.
+PIPELINE_MODULES = (
+    "PDL::Graphics::Gnuplot",
+    "PDL::GSL::INTEG",
+    "PDL::GSL::INTERP",
+    "Math::RungeKutta",
+    "Math::Interpolate",
+    "Math::Interpolator",
+    "Parallel::ForkManager",
+    "List::MoreUtils",
+    "Config::IniFiles",
+    "Text::CSV",
+    "Chart::Gnuplot",
+    "local::lib",
+)
 TRAP = (
     "Link-order trap: Perl puts -L/usr/local/lib first, so an old /usr/local/lib/libflux.a is linked "
     "silently instead of the new one; remove it first, or install to /usr/local"
@@ -59,6 +75,14 @@ def _config_fl_prefix():
         return ""
 
 
+def _loaded_prefix():
+    """The prefix of the Flux.pm that loads (PREFIX/lib/perl5/<arch>/Flux.pm, as install.sh lays it out), or ''."""
+    perl = _flux_perl() or shutil.which("perl")
+    code, out = _run([perl, "-MFlux", "-e", "print $INC{'Flux.pm'}"]) if perl else (1, "")
+    head, sep, _ = out.splitlines()[-1].partition("/lib/perl5/") if code == 0 and out else ("", "", "")
+    return head if sep else ""
+
+
 def _prefixes():
     out = []
     for p in (os.environ.get("FL_PREFIX", ""), _config_fl_prefix()):
@@ -69,7 +93,13 @@ def _prefixes():
 
 
 def _libflux_candidates():
-    """libflux.a paths in the order Perl links them: /usr/local/lib first, then $FL_PREFIX, then config fl_prefix."""
+    """libflux.a paths in the order Perl links them: /usr/local/lib first, then $FL_PREFIX, then config fl_prefix.
+
+    A core built by install.sh links its own by full path, so for that one it is the only candidate.
+    """
+    own = _loaded_prefix()
+    if own and os.path.isfile(os.path.join(own, "bin", "flux-perl")):
+        return [os.path.join(own, "lib", "libflux.a")]
     dirs = ["/usr/local/lib"] + [os.path.join(p, "lib") for p in _prefixes()]
     out = []
     for d in dirs:
@@ -121,6 +151,8 @@ def libflux_check(paths=None):
         return None, detail, _advice(level, _checkout_dir())
     if level == "optimized":
         return True, detail, ""
+    if os.path.isfile(os.path.join(os.path.dirname(os.path.dirname(results[0][0])), "bin", "flux-perl")):
+        return True, f"{results[0][0]}: built by install.sh", ""  # clang records no flags; the script passes -O2
     return "info", detail, f"hint: optimization level cannot be read; for speed build with {O2_MAKE}. {TRAP}"
 
 
@@ -132,6 +164,12 @@ def _flux_perl():
         return os.path.expanduser(configurations(debug=False).get("flux_perl") or "") or None
     except Exception:  # noqa: BLE001  the config check below reports a broken config.ini
         return None
+
+
+def flux_loads():
+    """True when the Perl that jobs run loads both PDL and Flux; install.sh builds the core when this is False."""
+    perl = _flux_perl() or shutil.which("perl")
+    return bool(perl) and _run([perl, "-MPDL", "-MFlux", "-e", "1"])[0] == 0
 
 
 def checks():
@@ -153,14 +191,14 @@ def checks():
     )
 
     code, out = _run([perl, "-MPDL", "-e", "print $PDL::VERSION"]) if perl else (1, "")
-    yield ("PDL", code == 0, out.splitlines()[-1] if out else "", "cpanm PDL (see fluxon-mhd/doc)")
+    yield ("PDL", code == 0, out.splitlines()[-1] if out else "", INSTALL)
 
     code, out = _run([perl, "-MFlux", "-e", "print $INC{'Flux.pm'}"]) if perl else (1, "")
     yield (
         "Flux (FLUX core)",
         code == 0,
         (out.splitlines()[-1] if code == 0 else out.splitlines()[0]) if out else "",
-        "build fluxon-mhd: cd fluxon-mhd && make everything (see fluxon-mhd/doc); "
+        f"{INSTALL}; "
         "if it says 'Permission denied' or names another user's path, remove stale PERL5LIB "
         "entries from your shell rc file",
     )
@@ -181,7 +219,21 @@ def checks():
         "(e.g. `perl $(which cpanm) Inline::C`); a C compiler (Xcode CLT) is also required",
     )
 
+    code, out = (
+        _run([perl, "-e", 'for (@ARGV) { eval "require $_; 1" or print "$_ " }', *PIPELINE_MODULES])
+        if perl
+        else (1, "")
+    )
+    yield (
+        "pipeline Perl modules",
+        code == 0 and not out,
+        f"missing: {out}" if out else "all load",
+        f"{INSTALL}, or `perl $(which cpanm) MODULE` with the cpanm of the same Perl",
+    )
+
     gp = shutil.which("gnuplot")
+    if gp is None and perl:  # install.sh's perl adds the folder of the gnuplot it was built with
+        gp = shutil.which("gnuplot", path=_run([perl, "-e", "print $ENV{PATH}"])[1])
     yield ("gnuplot", gp is not None, gp or "not found", "brew install gnuplot (or conda install gnuplot)")
 
     try:
