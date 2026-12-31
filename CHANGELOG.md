@@ -11,6 +11,12 @@ parentheses.
 
 ### Changed (check before upgrading)
 
+- The Parker wind is solved again from scratch: straight from the energy equation, through each fluxon's own critical point,
+  instead of searching for a starting speed. The old search returned 0 for most fluxons, and its nonzero speeds were not
+  valid Parker winds in the CR 2225 worlds checked, so **recompute Parker wind files made before this**. A fluxon with no
+  solution is now left out of the file and listed in a warning (it used to be a row of zeros), and the last open fluxon,
+  always skipped before, is included for every wind method. New setting `wind_temperature`, default 2e6 K: the 181.7 km/s
+  sound speed the old code used, which it labelled 1e6 K.
 - Output file names for wind and FLUXlight now carry `_f{N}_{inst}`, so runs with different fluxon counts or
   instruments no longer overwrite each other (A7-01, #94). Old files are not renamed.
 - FLUXlight writes one FITS file per channel and its cache is keyed on the render parameters; old `.light` caches

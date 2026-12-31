@@ -81,7 +81,7 @@ def generate_clean_wind_data(dat_file, pole_file, method, wind_file2, label_file
     ffid, pol, _, _, _ = np.loadtxt(pole_file).T
     unique_fid = np.unique(ffid)
     polar = [pol[np.where(ffid == fid_)[0][0]] for fid_ in unique_fid]
-    polarity = np.array(polar)
+    polarity = np.array(polar)[np.searchsorted(unique_fid, fid)]  # by id: fluxons with no wind solution have no row
     polarity_clean = polarity[inds_good]
 
     to_save = [ph0_clean, th0_clean, fr0_clean, vel0_clean, ph1_clean, th1_clean, fr1_clean, vel1_clean, polarity_clean]
@@ -510,7 +510,7 @@ def plot_wind_map_latitude(configs):
     for unique_value in unique_fid:
         index = np.where(ffid == unique_value)[0][0]
         polar.append(pol[index])
-    polarity = np.array(polar)
+    polarity = np.array(polar)[np.searchsorted(unique_fid, fid)]  # by id: fluxons with no wind solution have no row
 
     import matplotlib.gridspec as gridspec
 
